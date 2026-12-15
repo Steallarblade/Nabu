@@ -34,10 +34,6 @@ All notable changes to **LLM Inference Visualizer (X-Ray)** are documented here.
 - Stopped queuing/replaying events when no subscriber is connected; added `cached_tokens`, `prompt_tokens_processed` on `phase:decode`, and throttled `prefill_progress` events.
 - Documented the complete event contract in `xray/EVENTS.md`.
 
-### Security & Public Repo Prep
-- Audited all tracked files for personal paths, usernames, and secrets; replaced hardcoded local server paths with sibling-relative auto-detection (`DEFAULT_XRAY_SERVER_EXE`).
-- Added `.gitignore`, `xray/` source/patch export (`xray.h`, `xray.cpp`, `xray.patch`, `EVENTS.md`, `README.md`), and expanded unit/integration test suite to 52 passing tests.
-
 ## [0.1.0] — Stage A & Stage B1 (M1–M3)
 - Built Attach Mode Electron app: process-owned port discovery, engine classification, `safeStorage` key-file consent, `/props`/`/slots`/`/metrics` polling, GGUF header & layer inventory reader, diagnostics, trigger history, and safe mode.
 - Built initial M3 patched `llama.cpp` server (`GET /xray/events`, loopback-only, Bearer-only, fail-closed, single subscriber 409, no CORS) and Electron process guardian cleanup.
