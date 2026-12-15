@@ -86,6 +86,8 @@ export function createXrayView(elements) {
     // Dynamically discovered attention type per layer from real matmul weights ('full' | 'linear')
     layerAttnType: new Map(),
     // Orbit camera for 3D projection
+    vecMode: 'trajectory', // 'trajectory' | 'stacked'
+    stackSlice: 'all',     // 'all' | 'focus'
     yaw: 0.65,
     pitch: 0.35,
     zoom: 1.0,
@@ -101,6 +103,12 @@ export function createXrayView(elements) {
     lensEnabled: false,
     // Logit Lens latest guesses per sampled layer: Map<layer, { tokenIdx, top: [{token, id, p}] }>
     lensByLayer: new Map(),
+    // MoE Routing (M7): Map<layer, { experts: number[], weights: number[] }>, plus running hit counts
+    nExperts: 0,
+    nExpertsUsed: 0,
+    routeByLayer: new Map(),
+    expertHits: new Map(),
+    routeTotal: 0,
     // Live Thinking vs Answering subphase
     subphase: null,
     thinkingChunks: 0,
@@ -144,6 +152,9 @@ export function createXrayView(elements) {
     state.matmulTotal = 0;
     state.lastMatmul = null;
     state.lensByLayer.clear();
+    state.routeByLayer.clear();
+    state.expertHits.clear();
+    state.routeTotal = 0;
     state.subphase = null;
     state.thinkingChunks = 0;
     state.answerChunks = 0;
@@ -256,6 +267,8 @@ export function createXrayView(elements) {
       if (typeof event.probed === 'boolean') state.probed = event.probed;
       if (Number.isFinite(event.n_layers) && event.n_layers > 0) state.nLayers = event.n_layers;
       if (Number.isFinite(event.hidden_size) && event.hidden_size > 0) state.hiddenSize = event.hidden_size;
+      if (Number.isFinite(event.n_experts) && event.n_experts > 0) state.nExperts = event.n_experts;
+      if (Number.isFinite(event.n_experts_used) && event.n_experts_used > 0) state.nExpertsUsed = event.n_experts_used;
       if (Array.isArray(event.capabilities)) state.capabilities = event.capabilities;
       state.promptTokens = Number.isFinite(event.prompt_tokens) ? event.prompt_tokens : null;
       scheduleDraw();
@@ -382,6 +395,18 @@ export function createXrayView(elements) {
     if (event.type === 'lens') {
       if (Number.isFinite(event.layer) && Array.isArray(event.top)) {
         state.lensByLayer.set(event.layer, { tokenIdx: event.token_idx, top: event.top });
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'route') {
+      if (Number.isFinite(event.layer) && Array.isArray(event.experts)) {
+        state.routeTotal++;
+        state.routeByLayer.set(event.layer, { experts: event.experts, weights: event.weights || [] });
+        for (const ex of event.experts) {
+          if (ex + 1 > state.nExperts) state.nExperts = ex + 1;
+          state.expertHits.set(ex, (state.expertHits.get(ex) || 0) + 1);
+        }
       }
       scheduleDraw();
       return;
@@ -721,6 +746,10 @@ export function createXrayView(elements) {
   }
 
   function drawVector3d() {
+    if (state.vecMode === 'stacked') {
+      drawStackedLayers();
+      return;
+    }
     const info = resizeCanvas(elements.vecCanvas);
     if (!info) return;
     const { ctx, w, h } = info;
@@ -915,6 +944,167 @@ export function createXrayView(elements) {
     ctx.fillText(modeLabel, 10, h - 8);
   }
 
+  function drawStackedLayers() {
+    const info = resizeCanvas(elements.vecCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    if (state.capture !== 'full') {
+      drawCenteredNote(ctx, w, h, 'Stacked Layers (2.5D) requires Full capture mode.', 'Switch Capture mode to Full and restart X-Ray.');
+      return;
+    }
+
+    const useReplay = state.replayActive && state.recorded;
+    const activeMap = useReplay
+      ? (state.nodeKind === 'attn_residual' ? state.recorded.vecsAttn : state.recorded.vecsLOut)
+      : (state.trails.length ? state.trails[state.trails.length - 1].points : null);
+    const layerStatsRows = useReplay
+      ? (state.nodeKind === 'attn_residual' ? state.recorded.layersAttn : state.recorded.layersLOut)
+      : (state.nodeKind === 'attn_residual' ? state.layersAttn : state.layersLOut);
+
+    if (!activeMap || activeMap.size === 0) {
+      drawCenteredNote(ctx, w, h, 'Waiting for vec_sample events…', 'Stacked mode plots vertical layer depth (Z) + 2D plane slice per layer.');
+      return;
+    }
+
+    const totalLayers = Math.max(state.nLayers, 1);
+    const focusCenter = useReplay
+      ? state.replayLayer
+      : (state.hoverLayer >= 0 ? state.hoverLayer : Math.floor(totalLayers / 2));
+
+    let minL = 0;
+    let maxL = totalLayers - 1;
+    if (state.stackSlice === 'focus') {
+      minL = Math.max(0, focusCenter - 4);
+      maxL = Math.min(totalLayers - 1, focusCenter + 4);
+    }
+
+    const to2d = (vec) => {
+      const p3 = state.pca ? projectPca3d(state.pca, vec) : [vec[0] || 0, vec[1] || 0, vec[2] || 0];
+      return [p3[0], p3[1]];
+    };
+
+    // Normalize horizontal (x, y) across visible layers + landmarks
+    let maxXY = 1e-4;
+    const slicePoints = [];
+    for (let l = minL; l <= maxL; l++) {
+      if (useReplay && l > state.replayLayer && state.stackSlice !== 'focus') continue;
+      const vec = activeMap.get(l);
+      if (!vec) continue;
+      const [px, py] = to2d(vec);
+      maxXY = Math.max(maxXY, Math.abs(px), Math.abs(py));
+      const stat = layerStatsRows instanceof Map ? layerStatsRows.get(l) : layerStatsRows[l];
+      slicePoints.push({ layer: l, x: px, y: py, norm: stat?.norm ?? null, future: useReplay && l > state.replayLayer });
+    }
+    for (const lm of state.landmarks) {
+      maxXY = Math.max(maxXY, Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1]));
+    }
+
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const scale = Math.min(w, h) * 0.34 * state.zoom;
+    const cx = w * 0.5, cyScreen = h * 0.53;
+    const span = Math.max(1, maxL - minL);
+
+    const projectStack = (nx, ny, nz) => {
+      // nx, ny in [-1, 1] (horizontal plane), nz in [-1, 1] (vertical layer height)
+      const rx = nx * cy - ny * sy;
+      const rz = nx * sy + ny * cy;
+      const ry = nz * cp - rz * sp;
+      const rz2 = nz * sp + rz * cp;
+      const persp = 2.7 / (2.7 - rz2 * 0.6);
+      return { sx: cx + rx * scale * persp, sy: cyScreen - ry * scale * persp, depth: rz2 };
+    };
+
+    const drawPlane = (nz, strokeColor, fillAlpha, labelText) => {
+      const c0 = projectStack(-0.88, -0.88, nz);
+      const c1 = projectStack(0.88, -0.88, nz);
+      const c2 = projectStack(0.88, 0.88, nz);
+      const c3 = projectStack(-0.88, 0.88, nz);
+      ctx.beginPath();
+      ctx.moveTo(c0.sx, c0.sy); ctx.lineTo(c1.sx, c1.sy); ctx.lineTo(c2.sx, c2.sy); ctx.lineTo(c3.sx, c3.sy);
+      ctx.closePath();
+      if (fillAlpha > 0) {
+        ctx.fillStyle = `rgba(79,176,232,${fillAlpha})`;
+        ctx.fill();
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (labelText) {
+        ctx.fillStyle = '#8b949b';
+        ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(labelText, c1.sx + 6, c1.sy + 3);
+      }
+    };
+
+    // Draw vertical central axis (L_min -> L_max)
+    const botAxis = projectStack(0, 0, -1.05);
+    const topAxis = projectStack(0, 0, 1.05);
+    ctx.strokeStyle = '#26343c';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(botAxis.sx, botAxis.sy); ctx.lineTo(topAxis.sx, topAxis.sy); ctx.stroke();
+
+    // Draw layer slice planes (every layer in Focus mode; every 8th + Full-attn layers in All mode)
+    for (let l = minL; l <= maxL; l++) {
+      const nz = -0.95 + (1.9 * (l - minL)) / span;
+      const attn = state.layerAttnType.get(l);
+      const isCursor = (useReplay && l === state.replayLayer) || l === state.hoverLayer;
+      const showPlane = state.stackSlice === 'focus' || isCursor || l === minL || l === maxL || l % 8 === 0;
+      if (!showPlane) continue;
+      const stroke = isCursor ? '#ffffff' : (attn === 'full' ? '#366987' : '#212d34');
+      const fillA = isCursor ? 0.1 : (state.stackSlice === 'focus' ? 0.035 : 0.015);
+      const stat = layerStatsRows instanceof Map ? layerStatsRows.get(l) : layerStatsRows[l];
+      const lbl = state.stackSlice === 'focus' || isCursor || l === minL || l === maxL
+        ? `L${l}${attn === 'full' ? '·Full' : ''}${stat?.norm != null ? ' (' + stat.norm.toFixed(0) + ')' : ''}`
+        : `L${l}`;
+      drawPlane(nz, stroke, fillA, lbl);
+    }
+
+    // Draw Topic Landmarks on the top reference plane (z = +1.02) if PCA is active
+    for (const lm of state.landmarks) {
+      const pt = projectStack((lm.centroid[0] / maxXY) * 0.85, (lm.centroid[1] / maxXY) * 0.85, 1.02);
+      ctx.fillStyle = lm.color;
+      ctx.beginPath(); ctx.arc(pt.sx, pt.sy, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.font = '600 9px "IBM Plex Mono", Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(lm.label, pt.sx + 6, pt.sy + 3);
+    }
+
+    // Connect layer points vertically as a glowing stack ribbon
+    let prevPt = null;
+    let maxNorm = 1e-4;
+    for (const spItem of slicePoints) {
+      if (Number.isFinite(spItem.norm) && spItem.norm > maxNorm) maxNorm = spItem.norm;
+    }
+    for (const spItem of slicePoints) {
+      const nz = -0.95 + (1.9 * (spItem.layer - minL)) / span;
+      const pt = projectStack((spItem.x / maxXY) * 0.82, (spItem.y / maxXY) * 0.82, nz);
+      const frac = spItem.layer / Math.max(1, totalLayers - 1);
+      if (prevPt && !spItem.future) {
+        ctx.strokeStyle = lerpColor(frac);
+        ctx.lineWidth = 2.0;
+        ctx.beginPath(); ctx.moveTo(prevPt.sx, prevPt.sy); ctx.lineTo(pt.sx, pt.sy); ctx.stroke();
+      }
+      const isHead = (useReplay && spItem.layer === state.replayLayer) || spItem.layer === state.hoverLayer;
+      const radius = isHead ? 5.5 : (spItem.norm != null ? 2.2 + 3.2 * (spItem.norm / maxNorm) : 2.8);
+      ctx.fillStyle = isHead ? '#ffffff' : lerpColor(frac);
+      ctx.globalAlpha = spItem.future ? 0.25 : 0.95;
+      ctx.beginPath(); ctx.arc(pt.sx, pt.sy, radius, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+      prevPt = pt;
+    }
+
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    const sliceTag = state.stackSlice === 'focus' ? `Focus L${minL}..L${maxL}` : `All L0..L${totalLayers - 1}`;
+    ctx.fillText(`Stacked 2.5D (${sliceTag}) · Z = layer depth, XY = ${state.pca ? 'PC1/PC2' : 'p0/p1'}, dot size = norm · drag to orbit`, 10, h - 8);
+  }
+
   function drawMatmuls() {
     const info = resizeCanvas(elements.matmulCanvas);
     if (!info) return;
@@ -986,12 +1176,48 @@ export function createXrayView(elements) {
     }
   }
 
+  function drawRouteGrid() {
+    const info = resizeCanvas(elements.routeCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    if (state.nExperts <= 0 || state.routeByLayer.size === 0) {
+      drawCenteredNote(ctx, w, h, 'Dense model: every token uses the full MLP.', 'MoE expert routing lights up automatically on MoE GGUF models.');
+      if (elements.routeStatus) elements.routeStatus.textContent = 'Dense model · no MoE router nodes';
+      if (elements.routeSummary) elements.routeSummary.textContent = 'No MoE routing nodes detected in compute graph.';
+      return;
+    }
+
+    const layers = Math.max(state.nLayers, 1);
+    const experts = Math.max(state.nExperts, 1);
+    const cw = w / layers;
+    const ch = h / experts;
+    for (const [layer, data] of state.routeByLayer.entries()) {
+      for (let i = 0; i < data.experts.length; i++) {
+        const ex = data.experts[i];
+        const wt = Math.max(0.15, Math.min(1, Number(data.weights[i]) || 0.5));
+        ctx.fillStyle = lerpColor(wt);
+        ctx.fillRect(layer * cw, ex * ch, Math.max(2, cw - 0.5), Math.max(2, ch - 0.5));
+      }
+    }
+    if (elements.routeStatus) {
+      elements.routeStatus.textContent = `${state.nExperts} experts (top-${state.nExpertsUsed || '?'}) · ${state.routeTotal} route events`;
+    }
+    if (elements.routeSummary) {
+      const top = [...state.expertHits.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+      elements.routeSummary.textContent = 'Top active experts: ' + top.map(([e, c]) => `E${e} (${c})`).join(' · ');
+    }
+  }
+
   function drawAll() {
     drawHeader();
     drawLayerStrip();
     drawVector3d();
     drawMatmuls();
     drawLogitLens();
+    drawRouteGrid();
   }
 
   // Wire interactive controls
@@ -1003,6 +1229,15 @@ export function createXrayView(elements) {
     state.nodeKind = e.target.value;
     state.trails = [];
     state.currentTrail = null;
+    scheduleDraw();
+  });
+  elements.vecModeSelect?.addEventListener('change', (e) => {
+    state.vecMode = e.target.value === 'stacked' ? 'stacked' : 'trajectory';
+    if (elements.stackSliceSelect) elements.stackSliceSelect.hidden = state.vecMode !== 'stacked';
+    scheduleDraw();
+  });
+  elements.stackSliceSelect?.addEventListener('change', (e) => {
+    state.stackSlice = e.target.value === 'focus' ? 'focus' : 'all';
     scheduleDraw();
   });
 

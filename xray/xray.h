@@ -8,6 +8,7 @@
 
 constexpr int32_t XRAY_VEC_SAMPLE_DIM = 64;
 constexpr int32_t XRAY_LENS_TOP_K = 5;
+constexpr int32_t XRAY_ROUTE_MAX_K = 16;
 
 enum class xray_event_type : uint8_t {
     run_start,
@@ -17,6 +18,7 @@ enum class xray_event_type : uint8_t {
     vec_sample,
     matmul,
     lens,
+    route,
     token,
     stop,
 };
@@ -28,6 +30,8 @@ struct xray_graph_capabilities {
     bool probed = false;
     int32_t n_layers = 0;
     int32_t hidden_size = 0;
+    int32_t n_experts = 0;
+    int32_t n_experts_used = 0;
     bool has_l_out = false;
     bool has_attn_residual = false;
     bool has_ffn_out = false;
@@ -85,6 +89,9 @@ struct xray_event_record {
     float vec_sample[XRAY_VEC_SAMPLE_DIM];
     int32_t lens_count;
     xray_lens_top_item lens_top[XRAY_LENS_TOP_K];
+    int32_t route_count;
+    int32_t route_experts[XRAY_ROUTE_MAX_K];
+    float route_weights[XRAY_ROUTE_MAX_K];
     xray_event_type type;
     xray_phase phase;
     xray_capture_mode capture_mode;

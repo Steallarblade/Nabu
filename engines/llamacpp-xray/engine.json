@@ -1,0 +1,21 @@
+{
+  "id": "llamacpp-xray",
+  "name": "llama.cpp (X-Ray Patched)",
+  "mode": "xray",
+  "pinnedCommit": "3b4d6ab3f79651935fba1dd93732f29022a7f5f5",
+  "patchPath": "xray/xray.patch",
+  "capabilities": {
+    "layers": true,
+    "vec_sample": true,
+    "lens": true,
+    "matmul": true,
+    "route": true,
+    "weight_heatmap": true,
+    "spec_decode": false
+  },
+  "buildRecipe": {
+    "description": "Applies xray/xray.patch to llama.cpp and builds llama-server with CUDA.",
+    "cmakeConfigure": "cmake -S ../llama.cpp -B ../llama.cpp/build-xray -G \"Visual Studio 17 2022\" -A x64 -DGGML_CUDA=ON",
+    "cmakeBuild": "cmake --build ../llama.cpp/build-xray --config Release --target llama-server --parallel"
+  }
+}

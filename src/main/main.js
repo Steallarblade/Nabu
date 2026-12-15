@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Hub } from '../core/hub.js';
 import { DEFAULT_XRAY_SERVER_EXE, XraySession, findMatchingXrayServers, readGpuPreflight, terminateProcessTree } from '../core/xrayRuntime.js';
 import { consentMatches, maskPathSuffix, readKeyFile, stableEngineIdentity } from '../core/keyFile.js';
+import { getEngine, listEngines } from '../../engines/registry.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SAFE_MODE = process.argv.includes('--safe-mode');
@@ -275,6 +276,12 @@ app.whenReady().then(async () => {
       case 'xray-send-prompt': return xraySession ? await xraySession.sendPrompt(arg.prompt, { maxTokens: arg.maxTokens, autoTokens: arg.autoTokens === true, thinkingEnabled: arg.thinkingEnabled !== false }) : { ok: false, error: 'X-Ray session is unavailable.' };
       case 'xray-cancel-prompt': return xraySession ? xraySession.cancelPrompt() : { ok: true };
       case 'xray-weight-heatmap': return xraySession ? await xraySession.getWeightHeatmap(arg.name, arg.size) : { ok: false, error: 'X-Ray session is unavailable.' };
+      case 'list-engines': return { ok: true, engines: listEngines() };
+      case 'engine-build-status': {
+        const adapter = getEngine(arg.id || 'llamacpp-xray');
+        if (!adapter?.checkBuildStatus) return { ok: true, built: null, canRebuild: false, reason: 'No X-Ray build recipe for this engine.' };
+        return { ok: true, ...(await adapter.checkBuildStatus(arg.binaryPath || xraySettings.serverPath)) };
+      }
       case 'export-diagnostics': {
         const active = hub.active?.info;
         if (!active) return { ok: false, error: 'Select an engine before exporting diagnostics.' };

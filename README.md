@@ -35,6 +35,7 @@ A local-first Electron desktop visualizer and patched `llama.cpp` telemetry serv
 │   ├── main/          # Electron main process, IPC handlers, safeStorage keys, process guardian
 │   ├── preload/       # Context-isolated IPC bridge
 │   └── renderer/      # UI (Model layers, Live X-Ray 30fps canvases, Operations)
+├── engines/           # Modular engine adapters (llamacpp-xray, strata, openai-generic) & registry
 ├── xray/              # Patched llama.cpp C++ collector (xray.h, xray.cpp, xray.patch, EVENTS.md)
 ├── tests/             # Automated unit & integration tests (node --test)
 ├── scripts/           # Windows packaging helper
@@ -75,7 +76,7 @@ See [xray/README.md](xray/README.md) for the exact clone, patch, and CUDA CMake 
 ### Live X-Ray Tab
 - **Capture Modes:** `Off` (counters & phases only), `Light` (per-layer `l_out` stats), and `Full` (3D vector projections + optional GPU Logit Lens, `MUL_MAT` weight activity, and `attn_residual`).
 - **Live Layer Strip:** Real-time per-layer bars (`L2 norm`, `Max |x|`, `Std dev`, `Layer ms`, `Topic sep (cos)`, `Contrast A vs B`) with dynamic Full vs. Linear/SSM attention markers and exact hover readouts.
-- **3D Vector Path & Topic Landmarks:** Interactive drag-to-orbit / 6× zoom / Expandable 3D view with user-triggered **Probe Landmarks** (9 default topics + custom topic input) using real covariance-matrix PCA (`64 → 3`).
+- **3D Vector Path & Stacked Layers (2.5D):** Switch between a 3D PCA trajectory (`64 → 3`) and a **Stacked Layers (2.5D)** view (`Z = layer depth`, horizontal slice per layer with `All layers` or `Focus ±4 slices` synchronized to hover/replay). Includes drag-to-orbit, 6× zoom, Expand view, and user-triggered **Probe Landmarks** (9 defaults + custom topics).
 - **Contrast Probe (Set A vs. Set B):** Compare any two prompts (includes presets for Formal vs. Casual, Concise vs. Verbose, Safe vs. Refusal) to plot per-layer cosine divergence and the 3D separation vector.
 - **Single-Token Slow-Mo Replay:** Records the latest token's layers, 3D points, and matmuls so you can scrub `Layer 0 → N-1` at 2 / 5 / 12 layers/s.
 - **GPU Logit Lens:** Runs a batched `ggml_mul_mat` on the GPU against `output_norm.weight` and `output.weight` for 6 dynamically spaced layers (`L0 .. L(N-1)`), showing top-5 next-token guesses and probabilities.

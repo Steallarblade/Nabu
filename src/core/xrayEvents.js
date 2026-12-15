@@ -1,4 +1,4 @@
-const TYPES = new Set(['capabilities', 'run_start', 'phase', 'prefill_progress', 'layer', 'vec_sample', 'matmul', 'lens', 'token', 'stop', 'dropped']);
+const TYPES = new Set(['capabilities', 'run_start', 'phase', 'prefill_progress', 'layer', 'vec_sample', 'matmul', 'lens', 'route', 'token', 'stop', 'dropped']);
 const CAPTURE_MODES = new Set(['off', 'light', 'full']);
 const LAYER_NODES = new Set(['l_out', 'attn_residual']);
 const STOP_REASONS = new Set(['eos', 'stop', 'stop_string', 'limit', 'length', 'complete', 'cancelled', 'canceled', 'cancelled_or_error', 'abort', 'error', 'unknown']);
@@ -64,6 +64,8 @@ export function sanitizeXrayEvent(raw, { tokenIdsEnabled = false } = {}) {
     event.probed = typeof raw.probed === 'boolean' ? raw.probed : null;
     event.n_layers = numberOrNull(raw.n_layers);
     event.hidden_size = numberOrNull(raw.hidden_size);
+    event.n_experts = numberOrNull(raw.n_experts);
+    event.n_experts_used = numberOrNull(raw.n_experts_used);
     event.capabilities = sanitizeCapabilitiesList(raw.capabilities);
   }
   if (type === 'phase') {
@@ -111,6 +113,12 @@ export function sanitizeXrayEvent(raw, { tokenIdsEnabled = false } = {}) {
         p: numberOrNull(item?.p),
       }))
       : [];
+  }
+  if (type === 'route') {
+    event.token_idx = numberOrNull(raw.token_idx);
+    event.layer = numberOrNull(raw.layer);
+    event.experts = Array.isArray(raw.experts) ? raw.experts.slice(0, 16).map((v) => numberOrNull(v)).filter((v) => v !== null) : [];
+    event.weights = Array.isArray(raw.weights) ? raw.weights.slice(0, 16).map((v) => numberOrNull(v) ?? 0) : [];
   }
   if (type === 'token') {
     event.token_idx = numberOrNull(raw.token_idx);

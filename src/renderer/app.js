@@ -42,6 +42,8 @@ const xrayView = createXrayView({
   layerReadout: $('xray-layer-readout'),
   layerCanvas: $('xray-layer-canvas'),
   vecCanvas: $('xray-vec-canvas'),
+  vecModeSelect: $('xray-vec-mode'),
+  stackSliceSelect: $('xray-stack-slice'),
   matmulCanvas: $('xray-matmul-canvas'),
   matmulList: $('xray-matmul-list'),
   matmulCount: $('xray-matmul-count'),
@@ -51,6 +53,9 @@ const xrayView = createXrayView({
   lensStatus: $('xray-lens-status'),
   heatmapCanvas: $('xray-heatmap-canvas'),
   heatmapMeta: $('xray-heatmap-meta'),
+  routeCanvas: $('xray-route-canvas'),
+  routeStatus: $('xray-route-status'),
+  routeSummary: $('xray-route-summary'),
   replayToggle: $('xray-replay-toggle'),
   replayPlay: $('xray-replay-play'),
   replayPrev: $('xray-replay-prev'),
@@ -180,7 +185,7 @@ function setXrayEvent(event = {}) {
     queueUi('xray-numbers', renderXrayNumbers);
     return;
   }
-  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul') {
+  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul' || event.type === 'lens' || event.type === 'route') {
     xrayView.onEvent(event, xrayUi);
     return;
   }

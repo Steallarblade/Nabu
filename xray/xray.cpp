@@ -79,6 +79,9 @@ struct xray_state {
     std::vector<float> host_buf;
     std::vector<float> proj_matrix;
     size_t proj_hidden_size = 0;
+    int32_t pending_route_layer = -1;
+    int32_t pending_route_count = 0;
+    int32_t pending_route_experts[XRAY_ROUTE_MAX_K]{};
 
     // Dynamically discovered graph capabilities & weight tensor registry (no hardcoding).
     std::atomic<bool> caps_probed{false};
@@ -259,6 +262,12 @@ void probe_tensor_capabilities(const struct ggml_tensor * tensor) {
     }
     if (std::strstr(name, "ffn_moe_") != nullptr) {
         state.probe_work.has_moe_route = true;
+        int32_t moe_l = -1;
+        if (parse_layer_suffix(name, "ffn_moe_probs-", moe_l) && tensor->ne[0] > state.probe_work.n_experts) {
+            state.probe_work.n_experts = static_cast<int32_t>(tensor->ne[0]);
+        } else if (parse_layer_suffix(name, "ffn_moe_topk-", moe_l) && tensor->ne[0] > state.probe_work.n_experts_used) {
+            state.probe_work.n_experts_used = static_cast<int32_t>(tensor->ne[0]);
+        }
     }
 }
 
@@ -493,6 +502,8 @@ void xray_begin_decode_step(int32_t run_id, int32_t slot_id, int32_t token_index
     state.step.single_token_decode = single_token_decode;
     state.step.last_layer_tp = std::chrono::steady_clock::now();
     state.lens_samples.clear();
+    state.pending_route_layer = -1;
+    state.pending_route_count = 0;
     state.step_active.store(true, std::memory_order_release);
 }
 
@@ -550,6 +561,19 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
             enqueue_event(ev);
         }
 
+        // MoE routing nodes (tiny top-k ids & weights; zero cost on dense models).
+        if (state.probe_work.has_moe_route) {
+            int32_t moe_layer = -1;
+            if (tensor->type == GGML_TYPE_I32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+                tensor->ne[1] == 1 && tensor->ne[2] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_topk-", moe_layer)) {
+                return true;
+            }
+            if (tensor->type == GGML_TYPE_F32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+                tensor->ne[1] == 1 && tensor->ne[2] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_weights-", moe_layer)) {
+                return true;
+            }
+        }
+
         if (!is_single_token_f32_vector(tensor)) {
             return false;
         }
@@ -568,8 +592,44 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
     // Data phase (ask == false): always return true so ggml continues graph execution.
     if (mode == xray_capture_mode::off ||
         !state.step_active.load(std::memory_order_acquire) ||
-        !state.step.single_token_decode ||
-        !is_single_token_f32_vector(tensor)) {
+        !state.step.single_token_decode) {
+        return true;
+    }
+
+    // Handle MoE router top-k expert IDs & weights (only ~32 bytes copied).
+    if (state.probe_work.has_moe_route) {
+        int32_t moe_layer = -1;
+        if (tensor->type == GGML_TYPE_I32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+            parse_layer_suffix(tensor->name, "ffn_moe_topk-", moe_layer)) {
+            const int32_t k = static_cast<int32_t>(tensor->ne[0]);
+            ggml_backend_tensor_get(tensor, state.pending_route_experts, 0, static_cast<size_t>(k) * sizeof(int32_t));
+            state.pending_route_layer = moe_layer;
+            state.pending_route_count = k;
+            return true;
+        }
+        if (tensor->type == GGML_TYPE_F32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+            parse_layer_suffix(tensor->name, "ffn_moe_weights-", moe_layer)) {
+            if (state.pending_route_layer == moe_layer && state.pending_route_count > 0) {
+                const int32_t k = std::min(state.pending_route_count, static_cast<int32_t>(tensor->ne[0]));
+                float w[XRAY_ROUTE_MAX_K]{};
+                ggml_backend_tensor_get(tensor, w, 0, static_cast<size_t>(k) * sizeof(float));
+                auto rev = make_event(xray_event_type::route, state.step.run_id, state.step.slot_id);
+                rev.token_index = state.step.token_index;
+                rev.layer_index = moe_layer;
+                rev.route_count = k;
+                for (int32_t i = 0; i < k; ++i) {
+                    rev.route_experts[i] = state.pending_route_experts[i];
+                    rev.route_weights[i] = w[i];
+                }
+                enqueue_event(rev);
+                state.pending_route_layer = -1;
+                state.pending_route_count = 0;
+            }
+            return true;
+        }
+    }
+
+    if (!is_single_token_f32_vector(tensor)) {
         return true;
     }
 

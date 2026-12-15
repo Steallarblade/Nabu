@@ -1,0 +1,16 @@
+{
+  "id": "strata",
+  "name": "Strata (Native MoE + Speculative)",
+  "mode": "attach",
+  "capabilities": {
+    "layers": false,
+    "vec_sample": false,
+    "lens": false,
+    "matmul": false,
+    "route": false,
+    "weight_heatmap": false,
+    "spec_decode": true,
+    "expert_cache": true
+  },
+  "notes": "Reads Strata's native GET /metrics JSON and Prometheus endpoints for live speculative decoding acceptance rate, 3-tier VRAM/RAM/SSD expert cache hit rate, and NVML hardware metrics."
+}

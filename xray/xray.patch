@@ -27,7 +27,7 @@ index 4f3fa2458..2fc70660c 100644
  
  add_dependencies(${TARGET} llama-ui-assets)
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5a44bb7b3..fad17a4e8 100644
+index 5a44bb7b3..ce616906c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -22,8 +22,10 @@
@@ -41,7 +41,7 @@ index 5a44bb7b3..fad17a4e8 100644
  #include <cstddef>
  #include <cinttypes>
  #include <deque>
-@@ -45,6 +47,118 @@
+@@ -45,6 +47,134 @@
  
  constexpr int HTTP_POLLING_SECONDS = 1;
  
@@ -80,6 +80,7 @@ index 5a44bb7b3..fad17a4e8 100644
 +        case xray_event_type::vec_sample:       type = "vec_sample"; break;
 +        case xray_event_type::matmul:           type = "matmul"; break;
 +        case xray_event_type::lens:             type = "lens"; break;
++        case xray_event_type::route:            type = "route"; break;
 +        case xray_event_type::token:            type = "token"; break;
 +        case xray_event_type::stop:             type = "stop"; break;
 +    }
@@ -95,6 +96,10 @@ index 5a44bb7b3..fad17a4e8 100644
 +        if (event.caps.probed) {
 +            row["n_layers"] = event.caps.n_layers;
 +            row["hidden_size"] = event.caps.hidden_size;
++            if (event.caps.n_experts > 0) {
++                row["n_experts"] = event.caps.n_experts;
++                row["n_experts_used"] = event.caps.n_experts_used;
++            }
 +        }
 +        row["capabilities"] = xray_capabilities_to_json(event.caps);
 +    } else if (event.type == xray_event_type::phase) {
@@ -141,6 +146,17 @@ index 5a44bb7b3..fad17a4e8 100644
 +            });
 +        }
 +        row["top"] = std::move(top);
++    } else if (event.type == xray_event_type::route) {
++        row["token_idx"] = event.token_index;
++        row["layer"] = event.layer_index;
++        json experts = json::array();
++        json weights = json::array();
++        for (int32_t i = 0; i < event.route_count && i < XRAY_ROUTE_MAX_K; ++i) {
++            experts.push_back(event.route_experts[i]);
++            weights.push_back(event.route_weights[i]);
++        }
++        row["experts"] = std::move(experts);
++        row["weights"] = std::move(weights);
 +    } else if (event.type == xray_event_type::token) {
 +        row["token_idx"] = event.token_index;
 +        if (xray_event_token_ids_enabled()) {
@@ -160,7 +176,7 @@ index 5a44bb7b3..fad17a4e8 100644
  static common_speculative_output_limits server_output_limits(const common_params & params) {
      if (!params.mmproj.path.empty()) {
          const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
-@@ -411,6 +525,11 @@ struct server_slot {
+@@ -411,6 +541,11 @@ struct server_slot {
  
      server_slot_stats stats;
  
@@ -172,7 +188,7 @@ index 5a44bb7b3..fad17a4e8 100644
      // accepted tokens per draft position
      // not in server_slot_stats to avoid copying to every task result
      std::vector<uint64_t> n_accepted_per_pos;
-@@ -425,6 +544,11 @@ struct server_slot {
+@@ -425,6 +560,11 @@ struct server_slot {
      void reset() {
          SLT_DBG(*this, "%s", "\n");
  
@@ -184,7 +200,7 @@ index 5a44bb7b3..fad17a4e8 100644
          spec_is_replay = false;
  
          last_nl_pos    = 0;
-@@ -660,6 +784,11 @@ struct server_slot {
+@@ -660,6 +800,11 @@ struct server_slot {
          if (is_processing()) {
              GGML_ASSERT(task);
  
@@ -196,7 +212,7 @@ index 5a44bb7b3..fad17a4e8 100644
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
              t_last_used = ggml_time_us();
-@@ -2100,6 +2229,16 @@ private:
+@@ -2100,6 +2245,16 @@ private:
  
          slot.task = std::make_unique<const server_task>(std::move(task));
  
@@ -213,7 +229,7 @@ index 5a44bb7b3..fad17a4e8 100644
          if (slot.task->type == SERVER_TASK_TYPE_TTS) {
              slot.state = SLOT_STATE_PROCESSING_PROMPT;
          } else {
-@@ -2142,6 +2281,10 @@ private:
+@@ -2142,6 +2297,10 @@ private:
          const std::string token_str = result.text_to_send;
          slot.sampled = result.tok;
  
@@ -224,7 +240,7 @@ index 5a44bb7b3..fad17a4e8 100644
          slot.generated.append(token_str, result.tok);
          if (slot.task->params.return_tokens) {
              slot.generated_tokens.push_back(result.tok);
-@@ -2404,6 +2547,15 @@ private:
+@@ -2404,6 +2563,15 @@ private:
      }
  
      void send_final_response(server_slot & slot) {
@@ -240,7 +256,7 @@ index 5a44bb7b3..fad17a4e8 100644
          auto res = std::make_unique<server_task_result_cmpl_final>();
  
          res->id      = slot.task->id;
-@@ -4705,17 +4857,53 @@ private:
+@@ -4705,17 +4873,53 @@ private:
          }
  
          bool has_output = false;
@@ -294,7 +310,7 @@ index 5a44bb7b3..fad17a4e8 100644
              }
          });
  
-@@ -4844,6 +5032,17 @@ private:
+@@ -4844,6 +5048,17 @@ private:
                  if (slot.task->params.stream && slot.task->params.return_progress) {
                      send_partial_response(slot, {}, true);
                  }
@@ -312,7 +328,7 @@ index 5a44bb7b3..fad17a4e8 100644
              }
  
              if (!is_inside_view(slot.i_batch)) {
-@@ -4878,6 +5077,15 @@ private:
+@@ -4878,6 +5093,15 @@ private:
  
                  // prompt evaluated for next-token prediction
                  slot.state = SLOT_STATE_GENERATING;
@@ -328,7 +344,7 @@ index 5a44bb7b3..fad17a4e8 100644
  
                  if (slot.can_speculate()) {
                      common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
-@@ -5780,6 +5988,123 @@ void server_routes::init_routes() {
+@@ -5780,6 +6004,123 @@ void server_routes::init_routes() {
          return res;
      };
  

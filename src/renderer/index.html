@@ -196,8 +196,16 @@
         <div class="xray-live-grid">
           <div class="xray-card" id="xray-vec-card">
             <div class="xray-card-head">
-              <h3>3D Vector Path <span class="muted small">(64→3 projection · interpretive · dbl-click reset)</span></h3>
+              <h3>3D Vector Path <span class="muted small">(projection · dbl-click reset)</span></h3>
               <div class="xray-card-controls">
+                <select id="xray-vec-mode" title="Switch between 3D PCA trajectory and Stacked Layers (2.5D)">
+                  <option value="trajectory" selected>3D Trajectory</option>
+                  <option value="stacked">Stacked Layers (2.5D)</option>
+                </select>
+                <select id="xray-stack-slice" hidden title="Show all layers or focus ±4 slices around active/replay layer">
+                  <option value="all" selected>All layers</option>
+                  <option value="focus">Focus ±4 slices</option>
+                </select>
                 <span id="xray-landmark-status" class="muted small"></span>
                 <button class="action secondary xray-clear-btn" id="xray-probe-landmarks" disabled title="Run 9 short topic prompts in Full mode to map real PCA landmarks">Probe Landmarks</button>
                 <button class="action secondary xray-clear-btn" id="xray-clear-landmarks" hidden>Clear</button>
@@ -238,6 +246,14 @@
             </div>
             <canvas id="xray-heatmap-canvas" class="xray-canvas xray-heatmap-canvas"></canvas>
           </div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>MoE Expert Routing <span class="muted small">(Layers × Experts · router weights)</span></h3>
+            <span id="xray-route-status" class="muted small">Dense model: every token uses the full MLP</span>
+          </div>
+          <canvas id="xray-route-canvas" class="xray-canvas xray-canvas-sm"></canvas>
+          <div id="xray-route-summary" class="muted small">Awaiting MoE routing events (dense models do not route experts).</div>
         </div>
         <div class="xray-card">
           <div class="xray-card-head">
