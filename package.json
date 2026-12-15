@@ -1,0 +1,19 @@
+{
+  "name": "llm-inference-visualizer",
+  "version": "0.1.0",
+  "description": "Real-time visualizer for locally-running LLM inference engines",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "package:win": "node scripts/package-win.mjs",
+    "test": "node --test"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "electron": "^45.2.3",
+    "three": "^0.187.0"
+  }
+}

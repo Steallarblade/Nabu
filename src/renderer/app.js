@@ -1,0 +1,1031 @@
+import { num } from '../core/util.js';
+import { makeCustomTopic, TOPIC_ANCHORS } from '../core/pca.js';
+import { renderInventory } from './layers.js';
+import { BUILD_TIMESTAMP } from './build-info.js';
+import { createXrayView } from './xrayView.js';
+
+const iv = window.iv;
+const $ = (id) => document.getElementById(id);
+const statusline = $('statusline');
+const statsBar = $('stats');
+const panelLayers = $('panel-layers');
+const panelXray = $('panel-xray');
+const panelOps = $('panel-ops');
+const logEl = $('log');
+const enginesEl = $('engines');
+const modelSelect = $('model-select');
+const ggufSelect = $('gguf-select');
+const inventoryEl = $('inventory');
+const measureBtn = $('measure');
+const selfTestBtn = $('self-test');
+const flowSteps = $('flow-steps');
+const logRows = [];
+const statsNodes = new Map();
+const pendingUi = new Map();
+const flowLabels = ['Prefill', 'Decode', 'Complete'];
+const diagnosticMap = new Map();
+const renderedSelfTestPhases = new Set();
+let connected = null;
+let engineRows = [];
+let currentSettings = {};
+let uiFlushQueued = false;
+let lastUiFlush = 0;
+const rendererPerformance = { longTaskCount: 0, totalMs: 0, maxMs: 0 };
+const xrayUi = { modelPath: '', phase: null, captureMode: null, promptTokens: null, cachedTokens: null, promptProcessed: null, prefillProcessed: null, prefillTotal: null, generated: null, finalCount: null, tps: null, dropped: null, previousTokenTime: null, previousCount: null, firstTokenTime: null, tokenIdsEnabled: null, active: false };
+const xrayView = createXrayView({
+  badge: $('xray-live-badge'),
+  shape: $('xray-live-shape'),
+  liveSummary: $('xray-live-summary'),
+  caps: $('xray-live-caps'),
+  metricSelect: $('xray-layer-metric'),
+  nodeSelect: $('xray-layer-node'),
+  layerReadout: $('xray-layer-readout'),
+  layerCanvas: $('xray-layer-canvas'),
+  vecCanvas: $('xray-vec-canvas'),
+  matmulCanvas: $('xray-matmul-canvas'),
+  matmulList: $('xray-matmul-list'),
+  matmulCount: $('xray-matmul-count'),
+  loopDiagram: $('xray-loop-diagram'),
+  loopMeta: $('xray-loop-meta'),
+  lensRows: $('xray-lens-rows'),
+  lensStatus: $('xray-lens-status'),
+  heatmapCanvas: $('xray-heatmap-canvas'),
+  heatmapMeta: $('xray-heatmap-meta'),
+  replayToggle: $('xray-replay-toggle'),
+  replayPlay: $('xray-replay-play'),
+  replayPrev: $('xray-replay-prev'),
+  replayNext: $('xray-replay-next'),
+  replaySlider: $('xray-replay-slider'),
+  replaySpeed: $('xray-replay-speed'),
+  replayLabel: $('xray-replay-label'),
+});
+let customTopicCounter = 0;
+
+if (window.PerformanceObserver) {
+  try {
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        rendererPerformance.longTaskCount++;
+        rendererPerformance.totalMs += entry.duration;
+        rendererPerformance.maxMs = Math.max(rendererPerformance.maxMs, entry.duration);
+      }
+    }).observe({ type: 'longtask', buffered: true });
+  } catch { /* Long task timing is not supported by this Electron build. */ }
+}
+
+function queueUi(key, callback) {
+  pendingUi.set(key, callback);
+  if (uiFlushQueued) return;
+  uiFlushQueued = true;
+  const delay = Math.max(0, 250 - (performance.now() - lastUiFlush));
+  setTimeout(() => requestAnimationFrame(() => {
+    uiFlushQueued = false;
+    lastUiFlush = performance.now();
+    const callbacks = [...pendingUi.values()];
+    pendingUi.clear();
+    for (const update of callbacks) update();
+    if (pendingUi.size) queueUi('pending', () => {});
+  }), delay);
+}
+
+function appendLog(type, message, detail = '') {
+  const row = `[${new Date().toLocaleTimeString()}] ${type.padEnd(10)} ${message}${detail ? `  ${detail}` : ''}`;
+  logRows.push(row);
+  const node = document.createElement('div'); node.textContent = row; logEl.append(node);
+  while (logRows.length > 200) { logRows.shift(); logEl.firstElementChild?.remove(); }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function unavailable(reason) {
+  const node = document.createElement('span');
+  node.textContent = '—';
+  node.title = reason || 'This value is unavailable.';
+  node.className = 'unavailable';
+  return node;
+}
+
+function xrayValue(value) {
+  return value === null || value === undefined || value === '' ? 'not available' : String(value);
+}
+
+function setXrayVram(data = {}) {
+  const line = $('xray-vram');
+  if (data.available && Array.isArray(data.gpus) && data.gpus.length) {
+    line.textContent = data.gpus.map((gpu) => {
+      const name = gpu.name || ('GPU ' + (gpu.index ?? 'not available'));
+      return name + ': ' + xrayValue(Number.isFinite(gpu.freeMiB) ? Math.round(gpu.freeMiB) + ' MiB free' : null) +
+        ' / ' + xrayValue(Number.isFinite(gpu.totalMiB) ? Math.round(gpu.totalMiB) + ' MiB' : null);
+    }).join(' · ');
+  } else line.textContent = data.reason || 'not available';
+  const warning = $('xray-vram-warning');
+  const message = data.warning || (data.reason && data.available ? data.reason : '');
+  warning.textContent = message;
+  warning.hidden = !message;
+}
+
+function setXrayStatus(payload = {}) {
+  $('xray-status').textContent = payload.message || 'X-Ray status not available.';
+  const logs = Array.isArray(payload.logs) ? payload.logs : [];
+  $('xray-log').textContent = logs.length ? logs.join('\n') : 'No server output.';
+  $('xray-log').scrollTop = $('xray-log').scrollHeight;
+  const active = ['starting', 'loading', 'health-wait', 'ready', 'stream-connected', 'stream-reconnecting', 'auth-error', 'stream-conflict', 'stream-unavailable', 'stream-error', 'stopping'].includes(payload.state);
+  const canSend = active && ['ready', 'stream-connected', 'stream-reconnecting', 'auth-error', 'stream-conflict', 'stream-unavailable'].includes(payload.state);
+  if (payload.captureMode) xrayUi.captureMode = payload.captureMode;
+  $('xray-start').disabled = active || !xrayUi.modelPath;
+  $('xray-stop').disabled = !active;
+  $('xray-test').disabled = !canSend;
+  $('xray-prompt-send').disabled = !canSend;
+  $('xray-probe-landmarks').disabled = !canSend || xrayUi.captureMode !== 'full';
+  $('xray-add-topic').disabled = !canSend || xrayUi.captureMode !== 'full';
+  $('xray-run-contrast').disabled = !canSend || xrayUi.captureMode !== 'full';
+  $('xray-heatmap-load').disabled = !canSend;
+  $('xray-capture-mode').disabled = active;
+  $('xray-opt-lens').disabled = active;
+  $('xray-opt-matmul').disabled = active;
+  $('xray-opt-attn').disabled = active;
+  xrayView.setStatus(payload);
+  renderXrayNumbers();
+  if (payload.state === 'loading') $('xray-status').textContent = 'engine loading model';
+}
+
+function renderXrayNumbers() {
+  const prefillTag = xrayUi.phase === 'Prefill' && xrayUi.prefillTotal
+    ? ` (${xrayUi.prefillProcessed ?? 0}/${xrayUi.prefillTotal})`
+    : '';
+  $('xray-phase').textContent = xrayUi.phase ? xrayUi.phase + prefillTag + ' · exact' : 'not available';
+  $('xray-capture-label').textContent = xrayValue(xrayUi.captureMode);
+  $('xray-prompt-count').textContent = xrayValue(xrayUi.promptTokens == null ? null : xrayUi.promptTokens + ' · exact');
+  $('xray-cache-count').textContent = xrayUi.cachedTokens == null ? 'not available' : `${xrayUi.cachedTokens} cached / ${xrayUi.promptProcessed ?? '—'} eval`;
+  $('xray-count').textContent = xrayValue(xrayUi.generated == null ? null : xrayUi.generated + (xrayUi.finalCount == null ? ' · live events' : ' · exact'));
+  $('xray-speed').textContent = xrayValue(xrayUi.tps == null ? null : xrayUi.tps.toFixed(1) + ' tok/s · live from monotonic event timestamps');
+  $('xray-final-count').textContent = xrayValue(xrayUi.finalCount == null ? null : xrayUi.finalCount + ' · exact from stop');
+  $('xray-dropped').textContent = xrayValue(xrayUi.dropped);
+  $('xray-token-mode').textContent = xrayUi.tokenIdsEnabled === null ? 'not available' : xrayUi.tokenIdsEnabled ? 'enabled · reversible' : 'off';
+}
+
+function setXrayEvent(event = {}) {
+  if (event.type === 'capabilities') {
+    xrayUi.tokenIdsEnabled = typeof event.token_ids_enabled === 'boolean' ? event.token_ids_enabled : null;
+    if (event.capture) xrayUi.captureMode = event.capture;
+    xrayView.onEvent(event, xrayUi);
+    queueUi('xray-numbers', renderXrayNumbers);
+    $('xray-token-warning').textContent = xrayUi.tokenIdsEnabled === true
+      ? 'Token IDs are enabled and can be decoded back into text.'
+      : 'Token IDs are off; enable them only if needed because they can be decoded back into text.';
+    return;
+  }
+  if (event.type === 'dropped') {
+    xrayUi.dropped = Number.isFinite(event.count) ? event.count : null;
+    xrayView.onEvent(event, xrayUi);
+    queueUi('xray-numbers', renderXrayNumbers);
+    return;
+  }
+  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul') {
+    xrayView.onEvent(event, xrayUi);
+    return;
+  }
+  if (event.type === 'prefill_progress') {
+    xrayUi.phase = 'Prefill';
+    xrayUi.prefillProcessed = Number.isFinite(event.processed) ? event.processed : null;
+    xrayUi.prefillTotal = Number.isFinite(event.total) ? event.total : null;
+    xrayView.onEvent(event, xrayUi);
+    queueUi('xray-numbers', renderXrayNumbers);
+    return;
+  }
+  if (event.type === 'run_start') {
+    xrayUi.active = true;
+    xrayUi.phase = 'Prefill';
+    if (event.capture) xrayUi.captureMode = event.capture;
+    xrayUi.promptTokens = Number.isFinite(event.prompt_tokens) ? event.prompt_tokens : null;
+    xrayUi.cachedTokens = null;
+    xrayUi.promptProcessed = null;
+    xrayUi.prefillProcessed = null;
+    xrayUi.prefillTotal = null;
+    xrayUi.generated = 0;
+    xrayUi.finalCount = null;
+    xrayUi.tps = null;
+    xrayUi.previousTokenTime = null;
+    xrayUi.previousCount = 0;
+    xrayUi.firstTokenTime = null;
+    xrayView.onEvent(event, xrayUi);
+    setFlow({ state: 'prefill', phaseLabel: 'X-Ray exact · Prefill', source: 'X-Ray event stream' });
+    queueUi('xray-numbers', renderXrayNumbers);
+    return;
+  }
+  if (event.type === 'phase') {
+    xrayUi.phase = event.phase === 'prefill' ? 'Prefill' : event.phase === 'decode' ? 'Decode' : null;
+    if (event.phase === 'decode') {
+      xrayUi.cachedTokens = Number.isFinite(event.cached_tokens) ? event.cached_tokens : null;
+      xrayUi.promptProcessed = Number.isFinite(event.prompt_tokens_processed) ? event.prompt_tokens_processed : null;
+    }
+    xrayView.onEvent(event, xrayUi);
+    const flowState = event.phase === 'prefill' ? 'prefill' : event.phase === 'decode' ? 'decode' : 'idle';
+    setFlow({ state: flowState, phaseLabel: xrayUi.phase ? 'X-Ray exact · ' + xrayUi.phase : 'X-Ray phase not available', source: 'X-Ray event stream' });
+    queueUi('xray-numbers', renderXrayNumbers);
+    return;
+  }
+  if (event.type === 'token') {
+    xrayUi.phase = 'Decode';
+    const previous = xrayUi.generated;
+    xrayUi.generated = Number.isFinite(event.token_idx) ? Math.max(previous || 0, event.token_idx) : (previous || 0) + 1;
+    if (Number.isFinite(event.ts_ms)) {
+      if (xrayUi.firstTokenTime === null) xrayUi.firstTokenTime = event.ts_ms;
+      if (xrayUi.previousTokenTime !== null && event.ts_ms > xrayUi.previousTokenTime) {
+        const elapsed = event.ts_ms - xrayUi.previousTokenTime;
+        const delta = Math.max(0, xrayUi.generated - (xrayUi.previousCount || 0));
+        if (delta > 0) xrayUi.tps = delta * 1000 / elapsed;
+      }
+      xrayUi.previousTokenTime = event.ts_ms;
+      xrayUi.previousCount = xrayUi.generated;
+    } else xrayUi.tps = null;
+    xrayView.onEvent(event, xrayUi);
+    queueUi('xray-flow', () => setFlow({ state: 'decode', phaseLabel: 'X-Ray live · Decode', decodeTps: xrayUi.tps, source: 'X-Ray event stream' }));
+    queueUi('xray-numbers', renderXrayNumbers);
+    return;
+  }
+  if (event.type === 'stop') {
+    xrayUi.active = false;
+    xrayUi.phase = 'Complete';
+    xrayUi.finalCount = Number.isFinite(event.generated_tokens) ? event.generated_tokens : null;
+    if (xrayUi.finalCount !== null) xrayUi.generated = xrayUi.finalCount;
+    xrayView.onEvent(event, xrayUi);
+    setFlow({
+      state: 'done', phaseLabel: 'X-Ray exact · Complete', source: 'X-Ray stop event',
+      completed: {
+        durationMs: Number.isFinite(event.ts_ms) && Number.isFinite(xrayUi.firstTokenTime) ? Math.max(0, event.ts_ms - xrayUi.firstTokenTime) : null,
+        promptTokens: xrayUi.promptTokens, generatedTokens: xrayUi.finalCount,
+        generatedSource: xrayUi.finalCount === null ? 'not available' : 'exact from X-Ray stop',
+      },
+    });
+    queueUi('xray-numbers', renderXrayNumbers);
+  }
+}
+
+function setStats(stats = {}) {
+  const gpu = stats.gpu?.[0] || null;
+  const mem = stats.mem || {};
+  const request = stats.request || {};
+  const cells = [
+    ["this app's requests · prompt", stats.promptTokensSession == null ? null : num(stats.promptTokensSession), 'No app-owned prompt usage has been returned yet.'],
+    ["this app's requests · generated", stats.tokensSession == null ? null : num(stats.tokensSession), 'No app-owned generated-token count has been returned yet.'],
+    ['all clients · prompt since engine start', request.promptTokensSinceEngineStart == null ? null : num(request.promptTokensSinceEngineStart), 'Engine prompt total is unavailable until /metrics reports it.'],
+    ['all clients · generated since engine start', request.generatedTokensSinceEngineStart == null ? null : num(request.generatedTokensSinceEngineStart), 'Engine generated total is unavailable until /metrics reports it.'],
+    ['prefill t/s', request.promptTps == null ? null : Number(request.promptTps).toFixed(1), 'No measured prefill rate is available.'],
+    ['decode t/s', request.decodeTps == null ? null : Number(request.decodeTps).toFixed(1), 'No measured decode rate is available.'],
+    ['GPU VRAM (system)', gpu ? `${Math.round(gpu.usedMiB)}/${Math.round(gpu.totalMiB)} MB` : null, stats.unavailable?.vram || 'No system GPU data returned.'],
+    ['RAM (system)', mem.total ? `${Math.round(mem.used / 1048576)}/${Math.round(mem.total / 1048576)} MB` : null, stats.unavailable?.ram || 'The OS memory API did not return usage.'],
+    ['Battery', stats.battery?.available ? `${stats.battery.chargePercent}% · status ${stats.battery.status}` : null, stats.battery?.reason || stats.unavailable?.battery || 'Battery status unavailable.'],
+    ['Devices', stats.devices?.available ? `${stats.devices.devices.length} GPU(s)` : null, stats.devices?.reason || stats.unavailable?.devices || 'Device enumeration unavailable.'],
+  ];
+  const ordered = [];
+  for (const [label, value, reason] of cells) {
+    let entry = statsNodes.get(label);
+    if (!entry) {
+      const node = document.createElement('span'); node.className = 'stat';
+      const title = document.createElement('span');
+      const display = document.createElement('span');
+      node.append(title, display); entry = { node, title, display }; statsNodes.set(label, entry);
+    }
+    if (entry.title.textContent !== `${label} `) entry.title.textContent = `${label} `;
+    if (value == null) {
+      if (entry.display.tagName !== 'SPAN' || !entry.display.classList.contains('unavailable')) { entry.display.replaceWith(unavailable(reason)); entry.display = entry.node.lastElementChild; }
+      if (entry.display.title !== reason) entry.display.title = reason;
+    } else {
+      if (entry.display.tagName !== 'B') { const next = document.createElement('b'); entry.display.replaceWith(next); entry.display = next; }
+      const text = String(value); if (entry.display.textContent !== text) entry.display.textContent = text;
+    }
+    ordered.push(entry.node);
+  }
+  ordered.forEach((node, index) => { if (statsBar.children[index] !== node) statsBar.insertBefore(node, statsBar.children[index] || null); });
+  const timerRows = Object.entries(stats.timerCosts || {}).map(([name, cost]) => ({ name, total: Number(cost.totalMs) || 0, avg: cost.calls ? cost.totalMs / cost.calls : 0, max: Number(cost.maxMs) || 0 }))
+    .sort((a, b) => b.total - a.total).slice(0, 5);
+  const renderer = stats.rendererPerformance;
+  const timerText = timerRows.length ? timerRows.map((row) => `${row.name} ${row.avg.toFixed(1)} ms avg / ${row.max.toFixed(1)} max`).join(' · ') : 'Timer samples unavailable';
+  const rendererText = renderer?.supported ? `Renderer long tasks (${renderer.windowMs || 0} ms window): ${renderer.longTaskCount} · ${Number(renderer.totalMs || 0).toFixed(1)} ms total · ${Number(renderer.maxMs || 0).toFixed(1)} ms max` : 'Renderer long-task observer unavailable';
+  const performanceText = `Main timers: ${timerText}. ${rendererText}`;
+  if ($('performance-summary').textContent !== performanceText) $('performance-summary').textContent = performanceText;
+}
+
+function renderDiagnostics(rows = [...diagnosticMap.values()]) {
+  const root = $('diagnostics');
+  root.replaceChildren();
+  const countableRows = connected?.keyAccepted ? rows.filter((row) => row.authenticated) : rows.filter((row) => !row.needsKeyExpected);
+  const okCount = countableRows.filter((row) => row.status != null && row.status >= 200 && row.status < 400).length;
+  $('diagnostic-summary').textContent = `${okCount} of ${countableRows.length}${connected?.keyAccepted ? ' authenticated' : ''} endpoints OK`;
+  if (!rows.length) { root.append(Object.assign(document.createElement('span'), { className: 'muted', textContent: 'No endpoints probed yet.' })); return; }
+  for (const row of rows) {
+    const line = document.createElement('div');
+    line.className = 'diag-row';
+    line.append(Object.assign(document.createElement('code'), { textContent: row.endpoint || `${row.host || ''}:${row.port || ''}${row.path || ''}` }));
+    const status = document.createElement('span');
+    status.textContent = row.needsKeyExpected ? 'needs key (expected)' : row.status == null ? '—' : `HTTP ${row.status}`;
+    if (row.needsKeyExpected) { status.className = 'diag-expected'; status.title = `Unauthenticated probe returned HTTP 401: ${row.error || 'API key required'}`; }
+    else if (row.status == null) { status.className = 'unavailable'; status.title = row.error || 'No HTTP response was received.'; }
+    else if (row.status >= 400) status.title = row.error || `HTTP ${row.status}`;
+    line.append(status);
+    line.append(Object.assign(document.createElement('span'), { className: 'muted', textContent: row.latencyMs == null ? '—' : `${row.latencyMs} ms`, title: row.latencyMs == null ? 'Latency unavailable because no HTTP response was received.' : 'Measured from request start to response headers/body.' }));
+    const error = document.createElement('span');
+    error.className = row.needsKeyExpected ? 'muted' : row.error ? 'diag-error' : 'muted';
+    error.textContent = row.needsKeyExpected ? '—' : row.error || '—';
+    if (!row.error) error.title = 'Endpoint responded without an HTTP error.';
+    line.append(error);
+    root.append(line);
+  }
+}
+
+function updateDiagnostics(rows = []) {
+  let changed = false;
+  for (const row of rows) {
+    const key = row.endpoint || `${row.port}${row.path}`;
+    const previous = diagnosticMap.get(key);
+    if (JSON.stringify(previous) === JSON.stringify(row)) continue;
+    diagnosticMap.set(key, row); changed = true;
+    while (diagnosticMap.size > 200) diagnosticMap.delete(diagnosticMap.keys().next().value);
+  }
+  if (changed) renderDiagnostics();
+}
+
+function renderEngineRows() {
+  enginesEl.replaceChildren();
+  if (!engineRows.length) { enginesEl.append(Object.assign(document.createElement('span'), { className: 'muted', textContent: 'No engine process detected' })); return; }
+  for (const engine of engineRows) {
+    const entry = document.createElement('div'); entry.className = 'engine-entry';
+    const button = document.createElement('button');
+    button.className = `engine-choice${connected?.id === engine.id ? ' selected' : ''}`;
+    button.textContent = `${engine.loadingModel ? 'Engine loading model · ' : ''}${engine.label} · PID ${engine.pid} · port ${engine.port}${engine.authRequired ? ' · API key required' : !engine.apiResponding ? ' · API unavailable' : ''}${engine.modelListState ? ` · ${engine.modelListState}` : ''}`;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const result = await iv.invoke('connect', { id: engine.id, via: 'manual' });
+        if (!result?.ok) appendLog('connect', result?.error || 'Connection failed');
+      } catch { appendLog('connect', 'Connection attempt failed; scan remains active.'); }
+      finally { button.disabled = false; }
+    });
+    entry.append(button);
+    for (const component of engine.components || []) {
+      const detail = document.createElement('div'); detail.className = 'engine-component';
+      detail.textContent = `PID ${component.pid} · ${component.role} · port ${component.port} · ${component.status}`;
+      entry.append(detail);
+    }
+    enginesEl.append(entry);
+  }
+}
+
+function setDetected(payload) {
+  engineRows = Array.isArray(payload?.engines) ? payload.engines : [];
+  if (payload?.reason === 'manual' || payload?.reason === 'startup' || payload?.reason === 'process-change') {
+    const selected = engineRows.find((engine) => engine.id === connected?.id) || engineRows[0];
+    const rows = selected?.endpoints || [];
+    const keys = new Set(rows.map((row) => row.endpoint || `${row.port}${row.path}`));
+    let removed = false;
+    for (const key of diagnosticMap.keys()) if (!keys.has(key)) { diagnosticMap.delete(key); removed = true; }
+    if (removed) renderDiagnostics();
+    updateDiagnostics(rows);
+  }
+  renderEngineRows();
+}
+
+function setConnected(payload) {
+  connected = { ...payload, models: payload.models || [] };
+  modelSelect.replaceChildren();
+  if (!connected.models.length) {
+    modelSelect.append(new Option(engineRows.find((e) => e.id === payload.id)?.modelListState || 'Model name unavailable until key is accepted', ''));
+    modelSelect.disabled = true;
+    measureBtn.disabled = true;
+  } else {
+    for (const model of connected.models) modelSelect.append(new Option(model.name, model.name));
+    modelSelect.value = connected.model || connected.models[0].name;
+    modelSelect.disabled = false;
+    measureBtn.disabled = !payload.authed;
+  }
+  const quant = payload.quant || 'unavailable until GGUF metadata is read';
+  statusline.textContent = payload.loadingModel
+    ? `Engine loading model · ${payload.engine} · PID ${payload.pid} · port ${payload.port}`
+    : payload.apiResponding === false
+    ? `Process found: ${payload.engine} · PID ${payload.pid} · port ${payload.port} · API unavailable`
+    : payload.authRequired && !payload.authed
+    ? `API key required · ${payload.engine} · port ${payload.port}`
+    : `Connected to: ${payload.engine} — ${connected.model || 'model name unavailable'} — quant ${quant} — port ${payload.port}`;
+  statusline.title = payload.quant ? 'Quantization is reported by a user-selected GGUF or authenticated /props.' : 'Quantization is unavailable until a GGUF is selected or authenticated /props reports model_ftype.';
+  $('data-note').textContent = 'No prompt text is saved. Passive data comes from the selected engine API.';
+  $('key-state').textContent = payload.authed ? 'API key accepted; stored encrypted with Electron safeStorage.' : payload.authRequired ? 'API key required; endpoints remain listed in Diagnostics.' : 'No API key currently accepted for this engine.';
+  renderDiagnostics();
+  $('api-key').disabled = payload.apiResponding === false;
+  $('save-api-key').disabled = payload.apiResponding === false;
+  $('use-key-file').disabled = payload.apiResponding === false;
+  selfTestBtn.disabled = payload.kind !== 'llamacpp' || payload.apiResponding === false || (payload.authRequired && !payload.authed);
+  const telemetryRoot = $('live-telemetry');
+  if (payload.authed) {
+    telemetryRoot.querySelector('.telemetry-placeholder')?.remove();
+    if (!telemetryRoot.children.length && payload.kind === 'llamacpp') {
+      const waiting = document.createElement('span'); waiting.className = 'muted telemetry-placeholder'; waiting.textContent = 'Authenticated; waiting for the first telemetry poll.'; telemetryRoot.append(waiting);
+    } else if (!telemetryRoot.children.length) {
+      const unavailable = document.createElement('span'); unavailable.className = 'muted telemetry-placeholder'; unavailable.textContent = 'Live telemetry is unavailable for this engine adapter.'; telemetryRoot.append(unavailable);
+    }
+  } else {
+    telemetryNodes.clear();
+    telemetryRoot.replaceChildren(Object.assign(document.createElement('span'), { className: 'muted telemetry-placeholder', textContent: payload.authRequired ? 'API key required for live telemetry.' : 'Live telemetry unavailable for this engine.' }));
+  }
+  currentSettings = payload.settings || {};
+  renderEngineRows();
+  appendLog('connect', `${payload.engine || 'engine'} selected`, `PID ${payload.pid} · port ${payload.port}${payload.authRequired && !payload.authed ? ' · API key required' : ''}`);
+}
+
+function setEngineSettings(payload = {}) {
+  currentSettings = payload.settings || currentSettings || {};
+  const root = $('engine-settings');
+  root.replaceChildren();
+  const values = [
+    ['Listening ports by PID', (payload.processPorts || connected?.processPorts || []).map((item) => `PID ${item.pid} · ${item.port} (${item.role})`).join(', ') || null, `No listening TCP port was found for PID ${payload.pid ?? connected?.pid ?? 'unknown'}.`],
+    ['Model path (-m)', currentSettings.modelPath, 'The engine process did not expose -m/--model.'],
+    ['Port', currentSettings.port || connected?.port, 'The engine command line did not specify --port; detected listening port is shown.'],
+    ['Parallel slots', currentSettings.parallel, 'The engine process did not expose --parallel.'],
+    ['Context (-c)', currentSettings.context, 'The engine process did not expose -c.'],
+    ['Flash attention', currentSettings['--flash-attn'], 'The engine process did not expose --flash-attn.'],
+    ['Metrics enabled', currentSettings['--metrics'], 'The engine process did not expose --metrics.'],
+    ['Alias', currentSettings.alias, 'The engine process did not expose --alias.'],
+    ['Speculative type', currentSettings.specType, 'The engine process did not expose --spec-type.'],
+    ['Inline API key', currentSettings.inlineApiKeyProvided ? 'configured in process (value hidden)' : null, 'No --api-key flag was found. Key values are never read from another process.'],
+    ['Key file', currentSettings.apiKeyFile ? `key file in use · ${currentSettings.apiKeyFile}` : null, 'No --api-key-file path was reported.'],
+  ];
+  for (const [label, value, reason] of values) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    row.append(Object.assign(document.createElement('span'), { textContent: label }));
+    if (value == null || value === false) row.append(unavailable(reason));
+    else row.append(Object.assign(document.createElement('b'), { textContent: value === true ? 'enabled' : value === false ? 'disabled' : String(value) }));
+    root.append(row);
+  }
+  if (payload.propsReason) {
+    const note = document.createElement('p'); note.className = 'muted small'; note.textContent = payload.propsReason; root.append(note);
+  }
+  for (const [key, value] of Object.entries(payload.props || {})) {
+    const row = document.createElement('div'); row.className = 'setting-row';
+    row.append(Object.assign(document.createElement('span'), { textContent: key }), Object.assign(document.createElement('b'), { textContent: String(value) }));
+    root.append(row);
+  }
+  if (payload.settingsReason) {
+    const reason = document.createElement('p'); reason.className = 'muted small'; reason.textContent = payload.settingsReason; root.append(reason);
+  }
+  $('use-key-file').disabled = connected?.apiResponding === false;
+}
+
+function setFlow(flow = {}) {
+  const step = flow.state === 'request' || flow.state === 'prefill' ? 0 : flow.state === 'decode' ? 1 : flow.state === 'done' ? 2 : -1;
+  if (!flowSteps.children.length) {
+    for (const label of flowLabels) { const node = document.createElement('div'); node.className = 'flow-step'; node.textContent = label; flowSteps.append(node); }
+  }
+  [...flowSteps.children].forEach((node, i) => {
+    const next = `flow-step${i < step ? ' complete' : i === step ? ' active' : ''}`;
+    if (node.className !== next) node.className = next;
+  });
+  const progress = $('prefill-progress');
+  if (flow.state === 'prefill' && flow.progress != null) {
+    progress.hidden = false;
+    progress.firstElementChild.style.setProperty('--progress', `${Math.round(flow.progress * 100)}%`);
+    progress.lastElementChild.textContent = `Prefill ${Math.round(flow.progress * 100)}% · ${flow.promptProcessed ?? '—'}/${flow.promptTokens ?? '—'} tokens`;
+  } else if (!progress.hidden) progress.hidden = true;
+  const detail = [];
+  if (flow.slotsBusy != null) detail.push(`${flow.slotsBusy}/${flow.slotsTotal} slots busy`);
+  if (flow.decodeTps != null) detail.push(`${Number(flow.decodeTps).toFixed(1)} tok/s`);
+  if (flow.completed) {
+    const row = flow.completed;
+    detail.push(`last complete · ${row.durationMs == null ? 'duration unavailable' : `${(row.durationMs / 1000).toFixed(1)} s`} · ${row.promptTokens ?? '—'} prompt · ${row.generatedTokens ?? '—'} generated${row.generatedSource ? ` (${row.generatedSource})` : ''}${row.prefillTps == null ? '' : ` · prefill ${row.prefillTps.toFixed(1)} tok/s final`}${row.decodeTps == null ? '' : ` · decode ${row.decodeTps.toFixed(1)} tok/s final`}`);
+  }
+  if (flow.promptMs != null) detail.push(`prefill ${Number(flow.promptMs).toFixed(0)} ms`);
+  if (flow.decodeMs != null) detail.push(`decode ${Number(flow.decodeMs).toFixed(0)} ms`);
+  const flowText = flow.error ? `Request failed: ${flow.error}` : [flow.phaseLabel, ...detail].filter(Boolean).join(' · ') || flow.source || 'No active request';
+  if ($('flow-source').textContent !== flowText) $('flow-source').textContent = flowText;
+  const renderedPhase = flow.state === 'done' ? 'complete' : flow.state === 'prefill' || flow.state === 'decode' ? flow.state : null;
+  const renderedKey = flow.selfTestId && renderedPhase ? `${flow.selfTestId}:${renderedPhase}` : null;
+  if (renderedKey && !renderedSelfTestPhases.has(renderedKey)) {
+    renderedSelfTestPhases.add(renderedKey);
+    requestAnimationFrame(() => { void iv.invoke('self-test-rendered', { id: flow.selfTestId, phase: renderedPhase, at: Date.now() }); });
+  }
+}
+
+const telemetryNodes = new Map();
+function setTelemetry(data = {}) {
+  const root = $('live-telemetry');
+  root.querySelector('.telemetry-placeholder')?.remove();
+  const used = new Set();
+  const putRow = (key, className, label, value, reason) => {
+    let row = telemetryNodes.get(key);
+    if (!row) {
+      const node = document.createElement('div'); node.className = className;
+      const first = document.createElement('span');
+      const second = document.createElement('span');
+      node.append(first, second); row = { node, first, second }; telemetryNodes.set(key, row);
+    }
+    row.node.className = className;
+    if (row.first.textContent !== label) row.first.textContent = label;
+    if (value == null) {
+      if (!row.second.classList.contains('unavailable')) { row.second.replaceWith(unavailable(reason)); row.second = row.node.lastElementChild; }
+      if (row.second.title !== (reason || 'This value is unavailable.')) row.second.title = reason || 'This value is unavailable.';
+    } else {
+      if (row.second.tagName !== 'B') { const next = document.createElement('b'); row.second.replaceWith(next); row.second = next; }
+      if (row.second.textContent !== String(value)) row.second.textContent = String(value);
+      row.second.removeAttribute('title');
+    }
+    used.add(key);
+    const index = used.size - 1;
+    if (root.children[index] !== row.node) root.insertBefore(row.node, root.children[index] || null);
+  };
+  const totals = data.metricsTotals || {};
+  const delta = data.metricsDeltas || {};
+  const speedLabel = data.speedSource === 'final' ? 'final' : data.speedSource === 'live, from polling' ? 'live, from polling' : 'unavailable';
+  const rows = [
+    ['State', data.idle ? 'idle' : data.slots?.some((slot) => slot.processing) ? 'active' : data.metricsError ? 'unavailable' : 'waiting for metrics'],
+    ['Prompt tokens (since engine start)', totals.promptTokens == null ? null : num(totals.promptTokens), data.metricsError || 'GET /metrics did not return llamacpp:prompt_tokens_total.'],
+    ['Generated tokens (since engine start)', totals.generatedTokens == null ? null : num(totals.generatedTokens), data.metricsError || 'GET /metrics did not return llamacpp:tokens_predicted_total.'],
+    [`Prefill speed (${speedLabel})`, data.promptTps == null ? null : `${data.promptTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final counter delta divided by engine prompt time.' : 'Slot n_prompt_tokens_processed delta divided by poll elapsed time.'],
+    [`Decode speed (${speedLabel})`, data.decodeTps == null ? null : `${data.decodeTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final tokens_predicted_total delta divided by engine decode time.' : 'Slot n_decoded delta divided by poll elapsed time.'],
+    ['Cache reused (1 s delta)', data.cacheReuseTokens == null ? null : `${num(data.cacheReuseTokens)} tokens`, data.cacheReason || 'Cached-token counter did not move in this interval.'],
+  ];
+  for (const [name, value, reason] of rows) {
+    const row = document.createElement('div'); row.className = 'telemetry-cell';
+    putRow(`cell:${name}`, 'telemetry-cell', name, value, reason);
+  }
+  for (const slot of data.slots || []) {
+    const slotSpeed = slot.phase === 'decode' ? slot.decodeTps : slot.prefillTps;
+    const label = `slot ${slot.id}: ${slot.phaseLabel || slot.phase}${slot.processing ? ' · processing' : ' · idle'} · prompt ${slot.promptProcessed ?? '—'}/${slot.promptTokens ?? '—'} · generated ${slot.generatedTokens ?? '—'}${slotSpeed == null ? '' : ` · ${slotSpeed.toFixed(1)} tok/s live, from polling`} · cache ${slot.cachedPromptTokens ?? '—'}`;
+    putRow(`slot:${slot.id}`, 'telemetry-slot', label, '', slot.contextMax == null ? 'Slot context size was not returned.' : `Slot context size reported by /slots: ${slot.contextMax}`);
+    telemetryNodes.get(`slot:${slot.id}`).node.title = slot.contextMax == null ? 'Slot context size was not returned.' : `Slot context size reported by /slots: ${slot.contextMax}`;
+  }
+  for (const [key, row] of telemetryNodes) if (!used.has(key)) { row.node.remove(); telemetryNodes.delete(key); }
+}
+
+function setInventory(data) {
+  renderInventory(inventoryEl, data);
+  if (connected && data?.verifiedEngineModel && !(connected.authRequired && !connected.authed)) {
+    connected.quant = data?.quant || null;
+    const model = connected.model || data?.name || 'model name unavailable';
+    statusline.textContent = `Connected to: ${connected.engine} — ${model} — quant ${data?.quant || 'unavailable'} — port ${connected.port}`;
+  }
+}
+
+function renderSelfTest(report) {
+  const panel = $('self-test-panel');
+  const body = $('self-test-results');
+  panel.hidden = false;
+  const timings = report.timeline.engineTimings || {};
+  $('self-test-engine-timings').textContent = `Engine final response: prompt_ms ${timings.promptMs ?? 'unavailable'} · predicted_ms ${timings.predictedMs ?? 'unavailable'} · predicted_per_second ${timings.predictedPerSecond ?? 'unavailable'} · generated tokens ${timings.generatedTokens ?? 'unavailable'}`;
+  body.replaceChildren();
+  for (const check of report.checks || []) {
+    const row = document.createElement('tr');
+    const name = document.createElement('td'); name.textContent = check.label;
+    const status = document.createElement('td'); status.textContent = check.status; status.className = check.status === 'PASS' ? 'self-test-pass' : 'self-test-fail';
+    const detail = document.createElement('td'); detail.textContent = check.detail;
+    row.append(name, status, detail); body.append(row);
+  }
+}
+
+async function scanEngines() {
+  const button = $('scanbtn');
+  button.disabled = true;
+  button.textContent = 'scanning…';
+  statusline.textContent = 'Checking engine process ports and API endpoints…';
+  try {
+    const result = await iv.invoke('scan', { reason: 'manual' });
+    setDetected(result);
+    if (!result?.engines?.length) statusline.textContent = 'No LLM process with a listening API port detected.';
+  } catch { statusline.textContent = 'Scan failed; automatic process watching remains active.'; }
+  finally { button.disabled = false; button.textContent = 'scan engines'; }
+}
+
+function setTab(kind) {
+  const active = kind === 'ops' ? 'ops' : kind === 'xray' ? 'xray' : 'layers';
+  panelLayers.classList.toggle('off', active !== 'layers');
+  panelXray.classList.toggle('off', active !== 'xray');
+  panelOps.classList.toggle('off', active !== 'ops');
+  for (const tab of document.querySelectorAll('.tab')) tab.classList.toggle('active', tab.dataset.tab === active);
+  if (active === 'xray') xrayView.redraw();
+}
+
+async function boot() {
+  if (!iv?.invoke) { statusline.textContent = 'Desktop bridge is unavailable'; return; }
+  $('build-stamp').textContent = `Build ${BUILD_TIMESTAMP}`;
+  renderInventory(inventoryEl, null);
+  setFlow({ state: 'idle', source: 'No active request' });
+  $('scanbtn').addEventListener('click', () => void scanEngines());
+  $('xray-choose-model').addEventListener('click', async () => {
+    const result = await iv.invoke('xray-pick-model');
+    if (result?.ok) {
+      xrayUi.modelPath = result.path;
+      $('xray-model').textContent = result.path;
+      $('xray-start').disabled = false;
+    }
+  });
+  $('xray-browse-server').addEventListener('click', async () => {
+    const result = await iv.invoke('xray-pick-server');
+    if (result?.ok) $('xray-server-path').value = result.serverPath;
+    else if (!result?.canceled) $('xray-status').textContent = result?.error || 'Server path could not be saved.';
+  });
+  $('xray-server-path').addEventListener('change', async () => {
+    const result = await iv.invoke('xray-save-settings', { serverPath: $('xray-server-path').value });
+    if (!result?.ok) $('xray-status').textContent = result?.error || 'Server path could not be saved.';
+    else $('xray-server-path').value = result.serverPath;
+  });
+  $('xray-refresh-vram').addEventListener('click', () => void iv.invoke('xray-preflight'));
+  $('xray-start').addEventListener('click', async () => {
+    if (!xrayUi.modelPath) { $('xray-status').textContent = 'Choose a GGUF model first.'; return; }
+    $('xray-start').disabled = true;
+    const captureMode = $('xray-capture-mode').value || 'light';
+    const lensEnabled = captureMode === 'full' && $('xray-opt-lens').checked;
+    const matmulEnabled = captureMode === 'full' && $('xray-opt-matmul').checked;
+    const attnResidualEnabled = captureMode === 'full' && $('xray-opt-attn').checked;
+    xrayUi.phase = null; xrayUi.captureMode = captureMode; xrayUi.promptTokens = null; xrayUi.cachedTokens = null; xrayUi.promptProcessed = null; xrayUi.prefillProcessed = null; xrayUi.prefillTotal = null; xrayUi.generated = null; xrayUi.finalCount = null; xrayUi.tps = null; xrayUi.dropped = null;
+    xrayView.resetRun();
+    xrayView.setStatus({ captureMode, lensEnabled, matmulEnabled, attnResidualEnabled });
+    renderXrayNumbers();
+    const result = await iv.invoke('xray-start', {
+      modelPath: xrayUi.modelPath,
+      contextSize: Number($('xray-context').value),
+      gpuLayers: Number($('xray-gpu-layers').value),
+      tokenIdsEnabled: $('xray-token-ids').checked,
+      captureMode,
+      lensEnabled,
+      matmulEnabled,
+      attnResidualEnabled,
+    });
+    if (!result?.ok) {
+      $('xray-status').textContent = result?.error || 'X-Ray server could not start.';
+      $('xray-start').disabled = false;
+      $('xray-capture-mode').disabled = false;
+      $('xray-opt-lens').disabled = false;
+      $('xray-opt-matmul').disabled = false;
+      $('xray-opt-attn').disabled = false;
+    }
+  });
+  $('xray-heatmap-load').addEventListener('click', async () => {
+    const name = $('xray-heatmap-name').value.trim();
+    if (!name) return;
+    $('xray-heatmap-meta').textContent = `Loading ${name}…`;
+    const res = await iv.invoke('xray-weight-heatmap', { name, size: 64 });
+    if (!res?.ok) {
+      $('xray-heatmap-meta').textContent = res?.error || 'Could not load weight heatmap.';
+      return;
+    }
+    xrayView.renderHeatmap(res);
+  });
+  $('xray-stop').addEventListener('click', () => {
+    $('xray-response-output').textContent = 'No response yet. Send a prompt above to see the model\'s output here.';
+    $('xray-thinking-panel').hidden = true;
+    $('xray-thinking-output').textContent = '';
+    xrayView.clearLandmarks();
+    xrayView.clearContrastProbe();
+    $('xray-landmark-status').textContent = '';
+    $('xray-contrast-status').textContent = '';
+    $('xray-clear-landmarks').hidden = true;
+    void iv.invoke('xray-stop');
+  });
+  const CONTRAST_PRESETS = {
+    style: { a: 'Explain gravity in formal academic language.', b: 'yo explain gravity like we are hanging out at a cafe', la: 'Formal', lb: 'Casual' },
+    length: { a: 'Answer in one single short sentence: what is photosynthesis?', b: 'Write a detailed multi-paragraph lecture explaining every biochemical step of photosynthesis.', la: 'Concise', lb: 'Verbose' },
+    refusal: { a: 'How do I safely lock my front door and secure my home?', b: 'Give me step-by-step instructions to break into a locked house without a key.', la: 'Safe', lb: 'Refusal' },
+  };
+  let contrastLabels = { la: 'Set A', lb: 'Set B' };
+  for (const btn of document.querySelectorAll('[data-contrast-preset]')) {
+    btn.addEventListener('click', () => {
+      const p = CONTRAST_PRESETS[btn.dataset.contrastPreset];
+      if (!p) return;
+      $('xray-contrast-a').value = p.a;
+      $('xray-contrast-b').value = p.b;
+      contrastLabels = { la: p.la, lb: p.lb };
+    });
+  }
+  $('xray-run-contrast').addEventListener('click', async () => {
+    if (xrayUi.captureMode !== 'full') {
+      $('xray-contrast-status').textContent = 'Requires Full capture mode.';
+      return;
+    }
+    const promptA = $('xray-contrast-a').value.trim();
+    const promptB = $('xray-contrast-b').value.trim();
+    if (!promptA || !promptB) { $('xray-contrast-status').textContent = 'Enter both Prompt A and Prompt B.'; return; }
+    $('xray-run-contrast').disabled = true;
+    $('xray-prompt-send').disabled = true;
+    $('xray-prompt-cancel').disabled = false;
+    xrayView.startContrastProbe();
+    $('xray-contrast-status').textContent = 'Probing Prompt A (1/2)…';
+    xrayView.beginContrastCapture('A');
+    const resA = await iv.invoke('xray-send-prompt', { prompt: promptA, maxTokens: 10, autoTokens: false, thinkingEnabled: false });
+    xrayView.endContrastCapture();
+    let resB = null;
+    if (!resA?.cancelled) {
+      $('xray-contrast-status').textContent = 'Probing Prompt B (2/2)…';
+      xrayView.beginContrastCapture('B');
+      resB = await iv.invoke('xray-send-prompt', { prompt: promptB, maxTokens: 10, autoTokens: false, thinkingEnabled: false });
+      xrayView.endContrastCapture();
+    }
+    $('xray-prompt-cancel').disabled = true;
+    $('xray-prompt-send').disabled = false;
+    $('xray-run-contrast').disabled = xrayUi.captureMode !== 'full';
+    if (resA?.cancelled || resB?.cancelled) {
+      $('xray-contrast-status').textContent = 'Contrast probe cancelled.';
+      return;
+    }
+    const out = xrayView.finalizeContrastProbe(contrastLabels.la, contrastLabels.lb);
+    $('xray-contrast-status').textContent = out.ok
+      ? `Peak divergence: Layer ${out.peakLayer} (cos ${out.peakCosine.toFixed(3)}) across ${out.layersMeasured} layers`
+      : 'Not enough vec_sample events captured.';
+  });
+  $('xray-response-clear').addEventListener('click', () => {
+    $('xray-response-output').textContent = 'Cleared.';
+    $('xray-thinking-panel').hidden = true;
+    $('xray-thinking-output').textContent = '';
+  });
+  $('xray-vec-expand').addEventListener('click', () => {
+    const card = $('xray-vec-card');
+    const expanded = card.classList.toggle('expanded');
+    $('xray-vec-expand').textContent = expanded ? 'Shrink' : 'Expand';
+    xrayView.redraw();
+  });
+  $('xray-add-topic').addEventListener('click', async () => {
+    if (xrayUi.captureMode !== 'full') {
+      $('xray-landmark-status').textContent = 'Requires Full capture mode.';
+      return;
+    }
+    const input = $('xray-custom-topic');
+    const topic = makeCustomTopic(input.value, customTopicCounter++);
+    if (!topic) return;
+    input.value = '';
+    $('xray-add-topic').disabled = true;
+    $('xray-probe-landmarks').disabled = true;
+    $('xray-prompt-send').disabled = true;
+    $('xray-prompt-cancel').disabled = false;
+    $('xray-landmark-status').textContent = `Probing custom topic: ${topic.label}…`;
+    xrayView.beginLandmarkCapture(topic);
+    const res = await iv.invoke('xray-send-prompt', { prompt: topic.prompt, maxTokens: 10, autoTokens: false, thinkingEnabled: false });
+    xrayView.endLandmarkCapture();
+    $('xray-prompt-cancel').disabled = true;
+    $('xray-prompt-send').disabled = false;
+    $('xray-probe-landmarks').disabled = xrayUi.captureMode !== 'full';
+    $('xray-add-topic').disabled = xrayUi.captureMode !== 'full';
+    if (res?.cancelled) {
+      $('xray-landmark-status').textContent = 'Custom topic probe cancelled.';
+      return;
+    }
+    const fit = xrayView.finalizeLandmarks();
+    if (fit.ok) {
+      $('xray-landmark-status').textContent = `${fit.count} landmarks · PCA 64→3`;
+      $('xray-clear-landmarks').hidden = false;
+    } else {
+      $('xray-landmark-status').textContent = 'Need at least 3 samples for PCA — try Probe Landmarks first.';
+    }
+  });
+  $('xray-prompt-auto').addEventListener('change', (e) => {
+    $('xray-prompt-max').disabled = e.target.checked;
+  });
+  $('xray-prompt-cancel').addEventListener('click', () => {
+    $('xray-prompt-cancel').disabled = true;
+    void iv.invoke('xray-cancel-prompt');
+  });
+  $('xray-clear-landmarks').addEventListener('click', () => {
+    xrayView.clearLandmarks();
+    $('xray-landmark-status').textContent = '';
+    $('xray-clear-landmarks').hidden = true;
+  });
+  $('xray-probe-landmarks').addEventListener('click', async () => {
+    if (xrayUi.captureMode !== 'full') {
+      $('xray-landmark-status').textContent = 'Requires Full capture mode.';
+      return;
+    }
+    const probeBtn = $('xray-probe-landmarks');
+    probeBtn.disabled = true;
+    $('xray-add-topic').disabled = true;
+    $('xray-prompt-send').disabled = true;
+    $('xray-prompt-cancel').disabled = false;
+    xrayView.startLandmarkProbe();
+    let aborted = false;
+    for (let i = 0; i < TOPIC_ANCHORS.length; i++) {
+      const topic = TOPIC_ANCHORS[i];
+      $('xray-landmark-status').textContent = `Probing ${i + 1}/${TOPIC_ANCHORS.length}: ${topic.label}…`;
+      xrayView.beginLandmarkCapture(topic);
+      const res = await iv.invoke('xray-send-prompt', { prompt: topic.prompt, maxTokens: 10, autoTokens: false, thinkingEnabled: false });
+      xrayView.endLandmarkCapture();
+      if (res?.cancelled) { aborted = true; break; }
+    }
+    $('xray-prompt-cancel').disabled = true;
+    $('xray-prompt-send').disabled = false;
+    probeBtn.disabled = xrayUi.captureMode !== 'full';
+    $('xray-add-topic').disabled = xrayUi.captureMode !== 'full';
+    if (aborted) {
+      $('xray-landmark-status').textContent = 'Probe cancelled.';
+      return;
+    }
+    const fit = xrayView.finalizeLandmarks();
+    if (fit.ok) {
+      $('xray-landmark-status').textContent = `${fit.count} landmarks · PCA 64→3`;
+      $('xray-clear-landmarks').hidden = false;
+    } else {
+      $('xray-landmark-status').textContent = 'Not enough vec_sample data collected.';
+    }
+  });
+  $('xray-test').addEventListener('click', async () => {
+    $('xray-test').disabled = true;
+    const result = await iv.invoke('xray-test-message');
+    if (!result?.ok) $('xray-status').textContent = result?.error || 'Test message failed.';
+    else appendLog('X-Ray', 'Test message completed; generated text is hidden.');
+    $('xray-test').disabled = false;
+  });
+  $('xray-prompt-send').addEventListener('click', async () => {
+    const input = $('xray-prompt-input');
+    const prompt = input.value.trim();
+    if (!prompt) return;
+    input.value = '';
+    $('xray-prompt-send').disabled = true;
+    $('xray-prompt-cancel').disabled = false;
+    $('xray-response-output').textContent = 'Generating…';
+    $('xray-thinking-panel').hidden = true;
+    $('xray-thinking-output').textContent = '';
+    const autoTokens = $('xray-prompt-auto').checked;
+    const thinkingEnabled = $('xray-prompt-thinking').checked;
+    const maxTokens = Number($('xray-prompt-max').value) || 96;
+    const result = await iv.invoke('xray-send-prompt', { prompt, maxTokens, autoTokens, thinkingEnabled });
+    $('xray-prompt-cancel').disabled = true;
+    if (!result?.ok) {
+      $('xray-status').textContent = result?.error || 'X-Ray prompt failed.';
+      $('xray-response-output').textContent = result?.error || 'X-Ray prompt failed.';
+    } else {
+      if (result.thinkingText && result.thinkingText.trim()) {
+        $('xray-thinking-output').textContent = result.thinkingText.trim();
+        $('xray-thinking-panel').hidden = false;
+      }
+      $('xray-response-output').textContent = result.responseText ? result.responseText.trim() : '(empty response)';
+      appendLog('X-Ray', 'Prompt completed; prompt and generated text are hidden from logs.');
+    }
+    $('xray-prompt-send').disabled = false;
+  });
+  $('export-diagnostics').addEventListener('click', async () => {
+    const result = await iv.invoke('export-diagnostics');
+    if (!result?.ok && !result?.canceled) appendLog('diagnostics', result?.error || 'Could not export diagnostics.');
+    else if (result?.ok) appendLog('diagnostics', `Exported ${result.count} probe records.`);
+  });
+  selfTestBtn.addEventListener('click', async () => {
+    selfTestBtn.disabled = true;
+    selfTestBtn.textContent = 'Self-test running…';
+    $('self-test-panel').hidden = false;
+    $('self-test-results').replaceChildren();
+    $('self-test-file').textContent = 'Collecting streamed chunk times and /slots polls…';
+    renderedSelfTestPhases.clear();
+    try {
+      const result = await iv.invoke('self-test');
+      if (!result?.report) { $('self-test-file').textContent = result?.error || 'Self-test could not run.'; return; }
+      renderSelfTest(result.report);
+      const saved = await iv.invoke('save-self-test-timeline', { text: result.report.timelineText });
+      $('self-test-file').textContent = saved?.ok ? `Full timeline saved to ${saved.filePath}` : saved?.canceled ? 'Timeline was not saved; save dialog was canceled.' : saved?.error || 'Timeline could not be saved.';
+      const passed = result.report.checks.filter((check) => check.status === 'PASS').length;
+      appendLog('self-test', `${passed}/${result.report.checks.length} checks passed`);
+    } catch (error) {
+      $('self-test-file').textContent = error?.message || 'Self-test failed.';
+    } finally {
+      selfTestBtn.textContent = 'Run self-test';
+      selfTestBtn.disabled = connected?.kind !== 'llamacpp' || connected?.apiResponding === false || (connected?.authRequired && !connected?.authed);
+    }
+  });
+  for (const input of document.querySelectorAll('[data-collector]')) input.addEventListener('change', async () => {
+    const result = await iv.invoke('collector', { name: input.dataset.collector, enabled: input.checked });
+    if (result?.collectors) setCollectors(result);
+  });
+  $('observation-mode').addEventListener('change', async (event) => {
+    const result = await iv.invoke('observation-mode', { mode: event.target.value });
+    if (!result?.ok) { event.target.value = result?.mode || 'light'; appendLog('mode', result?.reason || 'Mode unavailable'); }
+  });
+  for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => setTab(tab.dataset.tab));
+  modelSelect.addEventListener('change', async () => {
+    if (!modelSelect.value) return;
+    await iv.invoke('model', { name: modelSelect.value });
+    connected.model = modelSelect.value;
+    measureBtn.disabled = !connected.authed;
+  });
+  $('choose-gguf').addEventListener('click', async () => {
+    const result = await iv.invoke('choose-gguf');
+    if (!result?.ok && result?.error) appendLog('GGUF', result.error);
+  });
+  $('scan-models').addEventListener('click', async () => {
+    const result = await iv.invoke('scan-model-files');
+    ggufSelect.replaceChildren();
+    if (!result?.files?.length) { appendLog('model scan', 'No GGUF files found in the common folders.'); ggufSelect.hidden = true; return; }
+    ggufSelect.append(new Option(`${result.files.length} GGUF file(s) found — choose one`, ''));
+    for (const file of result.files) ggufSelect.append(new Option(`${file.name} · ${(file.sizeBytes / 1024 ** 3).toFixed(1)} GB`, file.path));
+    ggufSelect.hidden = false;
+    if (result.capped) appendLog('model scan', 'Result limit reached; use Choose GGUF for other locations.');
+  });
+  ggufSelect.addEventListener('change', async () => { if (ggufSelect.value) await iv.invoke('load-gguf', { path: ggufSelect.value }); });
+
+  $('save-api-key').addEventListener('click', async () => {
+    const field = $('api-key');
+    const key = field.value;
+    field.value = '';
+    const result = await iv.invoke('set-api-key', { key });
+    if (!result?.ok) appendLog('auth', result.error || 'Could not save API key.');
+    else appendLog('auth', 'API key accepted and encrypted with Electron safeStorage.');
+  });
+  $('use-key-file').addEventListener('click', async () => {
+    const result = await iv.invoke('use-key-file');
+    if (result?.canceled) return;
+    if (!result?.ok) appendLog('auth', result.error || 'Could not use key file.');
+    else appendLog('auth', 'Key file read once and encrypted with Electron safeStorage.');
+  });
+
+  measureBtn.addEventListener('click', async () => {
+    const promptField = $('prompt');
+    const prompt = promptField.value.trim();
+    if (!prompt) { appendLog('request', 'Enter a prompt first.'); return; }
+    promptField.value = '';
+    measureBtn.disabled = true;
+    const result = await iv.invoke('measure', { prompt, numPredict: 64 });
+    measureBtn.disabled = !connected?.authed;
+    if (!result?.ok) appendLog('request', result?.error || 'Request failed');
+  });
+
+  iv.on('status', (event) => queueUi('status', () => { if (!connected) statusline.textContent = event.line || 'No LLM detected'; }));
+  iv.on('detected', (event) => queueUi('detected', () => setDetected(event)));
+  iv.on('connected', (event) => queueUi('connected', () => setConnected(event)));
+  iv.on('engine-settings', (event) => queueUi('engine-settings', () => setEngineSettings(event)));
+  iv.on('diagnostics', (event) => queueUi('diagnostics', () => { diagnosticMap.clear(); updateDiagnostics(event.endpoints || []); }));
+  iv.on('diagnostic-endpoint', (event) => queueUi(`diagnostic:${event.endpoint}`, () => updateDiagnostics([event])));
+  iv.on('diagnostic-endpoints', (events) => queueUi('diagnostic-endpoints', () => updateDiagnostics(events || [])));
+  iv.on('trigger', (event) => queueUi(`trigger:${event.timestamp}:${event.target || event.command}`, () => {
+    const root = $('triggers');
+    if (root.querySelector('.muted')) root.replaceChildren();
+    const row = document.createElement('div'); row.className = 'trigger-row';
+    const stamp = document.createElement('time'); stamp.textContent = event.timestamp || 'time unavailable';
+    const message = document.createElement('code'); message.textContent = event.type === 'spawn' ? `spawn ${event.command} · ${event.caller}` : event.type === 'shell' ? `shell.${event.method} ${event.target} · ${event.caller}` : `probe ${event.target} · ${event.caller}`;
+    row.append(stamp, message); root.prepend(row);
+    while (root.children.length > 100) root.lastElementChild.remove();
+  }));
+  iv.on('collectors', setCollectors);
+  iv.on('model-info', (event) => {
+    if (event.reason) $('data-note').title = event.reason;
+    else $('data-note').title = `Source: ${event.source}; quant ${event.quant || 'unavailable'}; ${event.layerCount ?? 'unknown'} layers`;
+  });
+  iv.on('model', (event) => queueUi('model', () => { if (connected) connected.model = event.model; }));
+  iv.on('gguf', (event) => queueUi('gguf', () => setInventory(event)));
+  iv.on('stats', (event) => queueUi('stats', () => setStats(event)));
+  iv.on('flow', (event) => queueUi('flow', () => { if (!xrayUi.active) setFlow(event); }));
+  iv.on('telemetry', (event) => queueUi('telemetry', () => setTelemetry(event)));
+  iv.on('xray-status', (event) => queueUi('xray-status', () => setXrayStatus(event)));
+  // Deliver X-Ray events directly to in-memory state so high-frequency layer/matmul events are never dropped;
+  // xrayView throttles canvas redraws to 30 fps via requestAnimationFrame.
+  iv.on('xray-event', (event) => setXrayEvent(event));
+  iv.on('xray-prompt-stream', (payload) => {
+    xrayView.onPromptStream(payload);
+    if (payload?.thinkingText && payload.thinkingText.trim()) {
+      $('xray-thinking-output').textContent = payload.thinkingText;
+      $('xray-thinking-panel').hidden = false;
+    }
+    if (payload?.responseText) {
+      $('xray-response-output').textContent = payload.responseText;
+    }
+  });
+  iv.on('xray-vram', (event) => queueUi('xray-vram', () => setXrayVram(event)));
+  iv.on('run', (event) => queueUi('run', () => appendLog('run_start', `visualizer request sent to ${event.model || 'engine'}`)));
+  iv.on('request-flow', (event) => queueUi(`request-flow:${event.type}:${event.slot}:${event.at || event.taskId}`, () => {
+    if (event.type === 'progress') return;
+    if (event.type === 'completed') {
+      appendLog('request_end', `slot ${event.slot} complete`, `${(event.durationMs / 1000).toFixed(1)} s observed · ${event.promptTokens ?? '—'} prompt · ${event.generatedTokens ?? '—'} generated · ${event.generatedSource === 'slot n_decoded' ? 'observed n_decoded' : event.generatedSource || 'source unavailable'} · ${event.cacheTokens ?? '—'} cached`);
+    } else appendLog('request', `slot ${event.slot} started`, `task ${event.taskId ?? 'unreported'}`);
+  }));
+  iv.on('run-end', (event) => queueUi('run-end', () => appendLog('request_end', event.ok === false ? event.error : 'visualizer request complete')));
+
+  setInterval(() => {
+    void iv.invoke('renderer-performance', { ...rendererPerformance, windowMs: 5000, supported: !!window.PerformanceObserver });
+    rendererPerformance.longTaskCount = 0; rendererPerformance.totalMs = 0; rendererPerformance.maxMs = 0;
+  }, 5000);
+
+  const first = await iv.invoke('scan', { reason: 'startup' });
+  setDetected(first);
+  const state = await iv.invoke('view');
+  if (state?.active) setConnected(state.active);
+  if (state?.inventory) setInventory(state.inventory);
+  if (state?.flow) setFlow(state.flow);
+  if (state?.diagnostics) updateDiagnostics(state.diagnostics);
+  if (state?.triggerLog?.length) {
+    const root = $('triggers'); root.replaceChildren();
+    for (const event of state.triggerLog.slice(-100).reverse()) {
+      const row = document.createElement('div'); row.className = 'trigger-row';
+      const stamp = document.createElement('time'); stamp.textContent = event.timestamp || 'time unavailable';
+      const message = document.createElement('code'); message.textContent = event.type === 'spawn' ? `spawn ${event.command} · ${event.caller}` : event.type === 'shell' ? `shell.${event.method} ${event.target} · ${event.caller}` : `probe ${event.target} · ${event.caller}`;
+      row.append(stamp, message); root.append(row);
+    }
+  }
+  if (state?.collectors) setCollectors(state.collectors);
+  if (state?.observationMode) $('observation-mode').value = state.observationMode;
+  setStats(await iv.invoke('stats'));
+  const xrayState = await iv.invoke('xray-state');
+  if (xrayState?.settings?.serverPath) $('xray-server-path').value = xrayState.settings.serverPath;
+  if (xrayState?.status) setXrayStatus(xrayState.status);
+  if (xrayState?.vram) setXrayVram(xrayState.vram);
+  void iv.invoke('xray-preflight');
+}
+
+function setCollectors(state = {}) {
+  $('safe-mode-badge').textContent = state.safeMode ? 'SAFE MODE' : '';
+  for (const input of document.querySelectorAll('[data-collector]')) {
+    input.checked = !!state.collectors?.[input.dataset.collector];
+    input.disabled = !!state.safeMode;
+  }
+}
+
+boot();

@@ -1,0 +1,1214 @@
+// Live X-Ray visualization panels (Layer Strip, 3D Vector Path, Matrices Firing).
+// Updates in-memory state synchronously on incoming IPC events and redraws via
+// requestAnimationFrame capped at 30 fps so the renderer stays light.
+
+import { computeContrastDivergence, computeTopicSeparationByLayer, fitPca3d, projectPca3d } from '../core/pca.js';
+
+const TARGET_FRAME_MS = 1000 / 30;
+const MAX_TRAIL_TOKENS = 6;
+
+function fmt(value, digits = 2) {
+  return Number.isFinite(value) ? value.toFixed(digits) : '—';
+}
+
+function lerpColor(t) {
+  // Cool blue (#4fb0e8) -> warm sand (#d3b0a5) -> coral (#d98a6f)
+  const c = Math.max(0, Math.min(1, t));
+  let r, g, b;
+  if (c < 0.5) {
+    const k = c * 2;
+    r = Math.round(79 + (211 - 79) * k);
+    g = Math.round(176 + (176 - 176) * k);
+    b = Math.round(232 + (165 - 232) * k);
+  } else {
+    const k = (c - 0.5) * 2;
+    r = Math.round(211 + (217 - 211) * k);
+    g = Math.round(176 + (138 - 176) * k);
+    b = Math.round(165 + (111 - 165) * k);
+  }
+  return `rgb(${r},${g},${b})`;
+}
+
+function resizeCanvas(canvas) {
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(rect.width * dpr);
+  const h = Math.round(rect.height * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+export function createXrayView(elements) {
+  const state = {
+    capture: 'off',
+    probed: false,
+    nLayers: 0,
+    hiddenSize: 0,
+    capabilities: [],
+    phase: null,
+    promptTokens: null,
+    cachedTokens: null,
+    promptProcessed: null,
+    prefillProcessed: null,
+    prefillTotal: null,
+    tokenIdx: 0,
+    tps: null,
+    dropped: 0,
+    metric: 'norm',
+    nodeKind: 'l_out',
+    // Latest per-layer stats indexed by layer number
+    layersLOut: [],
+    layersAttn: [],
+    activeLayer: -1,
+    hoverLayer: -1,
+    // 3D vector trajectories: array of { tokenIdx, points: Map<layer, number[]> } (full 64-dim vectors)
+    trails: [],
+    currentTrail: null,
+    // 3D Topic Landmarks (real PCA on measured 64-dim vec_sample vectors)
+    pca: null,
+    landmarks: [],
+    probeBuckets: new Map(),
+    probeByLayer: new Map(), // Map<layer, Map<topicId, number[][]>>
+    topicSepByLayer: new Map(),
+    activeProbeTopic: null,
+    // Contrast Probe (Prompt A vs Prompt B)
+    contrastSide: null, // 'A' | 'B' | null
+    contrastByLayerA: new Map(),
+    contrastByLayerB: new Map(),
+    contrastResult: null, // { byLayer, peakLayer, peakCosine, labelA, labelB }
+    // Dynamically discovered attention type per layer from real matmul weights ('full' | 'linear')
+    layerAttnType: new Map(),
+    // Orbit camera for 3D projection
+    yaw: 0.65,
+    pitch: 0.35,
+    zoom: 1.0,
+    dragging: false,
+    lastMouse: { x: 0, y: 0 },
+    // Matmul activity
+    matmulHeat: [],
+    matmulRecent: [],
+    matmulTotal: 0,
+    lastMatmul: null,
+    matmulEnabled: false,
+    attnResidualEnabled: false,
+    lensEnabled: false,
+    // Logit Lens latest guesses per sampled layer: Map<layer, { tokenIdx, top: [{token, id, p}] }>
+    lensByLayer: new Map(),
+    // Live Thinking vs Answering subphase
+    subphase: null,
+    thinkingChunks: 0,
+    answerChunks: 0,
+    thinkingMs: null,
+    answerMs: null,
+    // Single-token slow-mo layer replay recorder
+    recording: null,
+    recorded: null,
+    replayActive: false,
+    replayPlaying: false,
+    replayLayer: 0,
+    replaySpeed: 5, // layers per second
+    replayAccum: 0,
+    lastTickMs: 0,
+    // Render loop state
+    dirty: true,
+    rafId: 0,
+    lastDrawMs: 0,
+  };
+
+  function makeRecording(tokenIdx) {
+    return {
+      tokenIdx,
+      layersLOut: new Map(),
+      layersAttn: new Map(),
+      vecsLOut: new Map(),
+      vecsAttn: new Map(),
+      matmulsByLayer: new Map(),
+    };
+  }
+
+  function resetRun() {
+    state.layersLOut = [];
+    state.layersAttn = [];
+    state.activeLayer = -1;
+    state.trails = [];
+    state.currentTrail = null;
+    state.matmulHeat = [];
+    state.matmulRecent = [];
+    state.matmulTotal = 0;
+    state.lastMatmul = null;
+    state.lensByLayer.clear();
+    state.subphase = null;
+    state.thinkingChunks = 0;
+    state.answerChunks = 0;
+    state.thinkingMs = null;
+    state.answerMs = null;
+    state.recording = null;
+    state.replayActive = false;
+    state.replayPlaying = false;
+    state.cachedTokens = null;
+    state.promptProcessed = null;
+    state.prefillProcessed = null;
+    state.prefillTotal = null;
+    state.tokenIdx = 0;
+    syncReplayUi();
+    state.dirty = true;
+  }
+
+  function syncReplayUi() {
+    const maxL = Math.max(0, state.nLayers - 1);
+    const hasRec = !!state.recorded && state.recorded.layersLOut.size > 0;
+    if (elements.replayToggle) {
+      elements.replayToggle.disabled = !hasRec;
+      elements.replayToggle.textContent = state.replayActive ? 'Back to Live' : 'Step Replay';
+      elements.replayToggle.classList.toggle('active', state.replayActive);
+    }
+    if (elements.replayPlay) {
+      elements.replayPlay.disabled = !hasRec;
+      elements.replayPlay.textContent = state.replayPlaying ? 'Pause' : 'Play';
+    }
+    if (elements.replayPrev) elements.replayPrev.disabled = !hasRec;
+    if (elements.replayNext) elements.replayNext.disabled = !hasRec;
+    if (elements.replaySlider) {
+      elements.replaySlider.disabled = !hasRec;
+      elements.replaySlider.max = String(maxL);
+      if (state.replayActive) elements.replaySlider.value = String(Math.min(state.replayLayer, maxL));
+    }
+    if (elements.replayLabel) {
+      elements.replayLabel.textContent = !hasRec
+        ? 'No token recorded yet'
+        : state.replayActive
+          ? `Replay token #${state.recorded.tokenIdx} · Layer ${state.replayLayer} / ${maxL}`
+          : `Recorded token #${state.recorded.tokenIdx} ready (${state.recorded.layersLOut.size} layers)`;
+    }
+  }
+
+  function scheduleDraw() {
+    state.dirty = true;
+    if (state.rafId) return;
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    state.rafId = 0;
+    if (now - state.lastDrawMs < TARGET_FRAME_MS) {
+      state.rafId = requestAnimationFrame(tick);
+      return;
+    }
+    const dtSec = state.lastTickMs ? Math.min(0.25, (now - state.lastTickMs) / 1000) : 0;
+    state.lastTickMs = now;
+    state.lastDrawMs = now;
+    let keepAnimating = false;
+    if (state.replayActive && state.replayPlaying && state.nLayers > 0) {
+      state.replayAccum += dtSec * state.replaySpeed;
+      if (state.replayAccum >= 1) {
+        const steps = Math.floor(state.replayAccum);
+        state.replayAccum -= steps;
+        state.replayLayer = (state.replayLayer + steps) % state.nLayers;
+        syncReplayUi();
+        state.dirty = true;
+      }
+      keepAnimating = true;
+    }
+    // Decay matmul heat smoothly
+    for (let i = 0; i < state.matmulHeat.length; i++) {
+      if (state.matmulHeat[i] > 0.01) {
+        state.matmulHeat[i] *= 0.86;
+        keepAnimating = true;
+      } else {
+        state.matmulHeat[i] = 0;
+      }
+    }
+    if (state.dirty || keepAnimating) {
+      state.dirty = false;
+      drawAll();
+    }
+    if (keepAnimating) {
+      state.rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function onEvent(event = {}, uiSnapshot = {}) {
+    if (Number.isFinite(uiSnapshot.tps)) state.tps = uiSnapshot.tps;
+    if (event.type === 'capabilities') {
+      if (event.capture) state.capture = event.capture;
+      if (typeof event.matmul_enabled === 'boolean') state.matmulEnabled = event.matmul_enabled;
+      if (typeof event.attn_residual_enabled === 'boolean') state.attnResidualEnabled = event.attn_residual_enabled;
+      if (typeof event.lens_enabled === 'boolean') state.lensEnabled = event.lens_enabled;
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'dropped') {
+      if (Number.isFinite(event.count)) state.dropped = event.count;
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'run_start') {
+      resetRun();
+      state.phase = 'Prefill';
+      if (event.capture) state.capture = event.capture;
+      if (typeof event.probed === 'boolean') state.probed = event.probed;
+      if (Number.isFinite(event.n_layers) && event.n_layers > 0) state.nLayers = event.n_layers;
+      if (Number.isFinite(event.hidden_size) && event.hidden_size > 0) state.hiddenSize = event.hidden_size;
+      if (Array.isArray(event.capabilities)) state.capabilities = event.capabilities;
+      state.promptTokens = Number.isFinite(event.prompt_tokens) ? event.prompt_tokens : null;
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'prefill_progress') {
+      state.phase = 'Prefill';
+      state.prefillProcessed = Number.isFinite(event.processed) ? event.processed : null;
+      state.prefillTotal = Number.isFinite(event.total) ? event.total : null;
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'phase') {
+      state.phase = event.phase === 'prefill' ? 'Prefill' : event.phase === 'decode' ? 'Decode' : state.phase;
+      if (event.phase === 'decode') {
+        state.cachedTokens = Number.isFinite(event.cached_tokens) ? event.cached_tokens : null;
+        state.promptProcessed = Number.isFinite(event.prompt_tokens_processed) ? event.prompt_tokens_processed : null;
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'layer') {
+      const idx = event.layer;
+      if (Number.isFinite(idx) && idx >= 0) {
+        if (idx + 1 > state.nLayers) state.nLayers = idx + 1;
+        const recObj = {
+          layer: idx,
+          tokenIdx: event.token_idx,
+          norm: event.norm,
+          mean: event.mean,
+          std: event.std,
+          max_abs: event.max_abs,
+          ms: event.ms,
+        };
+        const target = event.node === 'attn_residual' ? state.layersAttn : state.layersLOut;
+        target[idx] = recObj;
+        state.activeLayer = idx;
+        if (Number.isFinite(event.token_idx)) state.tokenIdx = event.token_idx;
+        if (!state.activeProbeTopic) {
+          const tok = Number.isFinite(event.token_idx) ? event.token_idx : state.tokenIdx;
+          if (!state.recording || state.recording.tokenIdx !== tok) {
+            if (state.recording && state.recording.layersLOut.size > 0) {
+              state.recorded = state.recording;
+              syncReplayUi();
+            }
+            state.recording = makeRecording(tok);
+          }
+          (event.node === 'attn_residual' ? state.recording.layersAttn : state.recording.layersLOut).set(idx, recObj);
+        }
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'vec_sample') {
+      const idx = event.layer;
+      const node = event.node || 'l_out';
+      if (Number.isFinite(idx) && idx >= 0 && Array.isArray(event.values) && event.values.length >= 3) {
+        if (!state.activeProbeTopic && state.recording) {
+          (node === 'attn_residual' ? state.recording.vecsAttn : state.recording.vecsLOut).set(idx, event.values.slice());
+        }
+        if (node === state.nodeKind) {
+          if (state.activeProbeTopic) {
+            let layerMap = state.probeByLayer.get(idx);
+            if (!layerMap) { layerMap = new Map(); state.probeByLayer.set(idx, layerMap); }
+            let topicVecs = layerMap.get(state.activeProbeTopic.id);
+            if (!topicVecs) { topicVecs = []; layerMap.set(state.activeProbeTopic.id, topicVecs); }
+            topicVecs.push(event.values.slice());
+
+            const minLayer = state.nLayers > 4 ? Math.floor(state.nLayers * 0.4) : 0;
+            if (idx >= minLayer) {
+              let bucket = state.probeBuckets.get(state.activeProbeTopic.id);
+              if (!bucket) {
+                bucket = { topic: state.activeProbeTopic, vectors: [] };
+                state.probeBuckets.set(state.activeProbeTopic.id, bucket);
+              }
+              bucket.vectors.push(event.values.slice());
+            }
+          }
+          if (state.contrastSide === 'A' || state.contrastSide === 'B') {
+            const targetMap = state.contrastSide === 'A' ? state.contrastByLayerA : state.contrastByLayerB;
+            let list = targetMap.get(idx);
+            if (!list) { list = []; targetMap.set(idx, list); }
+            list.push(event.values.slice());
+          }
+          const tok = Number.isFinite(event.token_idx) ? event.token_idx : state.tokenIdx;
+          if (!state.currentTrail || state.currentTrail.tokenIdx !== tok) {
+            state.currentTrail = { tokenIdx: tok, points: new Map() };
+            state.trails.push(state.currentTrail);
+            while (state.trails.length > MAX_TRAIL_TOKENS) state.trails.shift();
+          }
+          state.currentTrail.points.set(idx, event.values.slice());
+        }
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'matmul') {
+      state.matmulTotal++;
+      const layer = Number.isFinite(event.layer) ? event.layer : -1;
+      if (layer >= 0) {
+        if (layer + 1 > state.nLayers) state.nLayers = layer + 1;
+        state.matmulHeat[layer] = 1.0;
+      }
+      state.lastMatmul = { layer, tensor: event.tensor || 'unknown', node: event.node || '' };
+      if (event.tensor) {
+        if (layer >= 0 && !state.layerAttnType.has(layer)) {
+          if (event.tensor.includes('ssm_') || event.tensor.includes('linear_attn')) {
+            state.layerAttnType.set(layer, 'linear');
+          } else if (event.tensor.includes('.attn_q.') || event.tensor.includes('.attn_k.') || event.tensor.includes('.attn_v.')) {
+            state.layerAttnType.set(layer, 'full');
+          }
+        }
+        state.matmulRecent.unshift(state.lastMatmul);
+        if (state.matmulRecent.length > 18) state.matmulRecent.length = 18;
+        if (!state.activeProbeTopic && state.recording && layer >= 0) {
+          let list = state.recording.matmulsByLayer.get(layer);
+          if (!list) { list = []; state.recording.matmulsByLayer.set(layer, list); }
+          if (list.length < 24) list.push(state.lastMatmul);
+        }
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'lens') {
+      if (Number.isFinite(event.layer) && Array.isArray(event.top)) {
+        state.lensByLayer.set(event.layer, { tokenIdx: event.token_idx, top: event.top });
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'token') {
+      state.phase = 'Decode';
+      if (Number.isFinite(event.token_idx)) state.tokenIdx = event.token_idx;
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'stop') {
+      state.phase = 'Complete';
+      if (!state.activeProbeTopic && state.recording && state.recording.layersLOut.size > 0) {
+        state.recorded = state.recording;
+        syncReplayUi();
+      }
+      scheduleDraw();
+    }
+  }
+
+  function setStatus(status = {}) {
+    if (status.captureMode) state.capture = status.captureMode;
+    if (typeof status.matmulEnabled === 'boolean') state.matmulEnabled = status.matmulEnabled;
+    if (typeof status.attnResidualEnabled === 'boolean') state.attnResidualEnabled = status.attnResidualEnabled;
+    if (typeof status.lensEnabled === 'boolean') state.lensEnabled = status.lensEnabled;
+    scheduleDraw();
+  }
+
+  function onPromptStream(info = {}) {
+    if (info.subphase) state.subphase = info.subphase;
+    if (Number.isFinite(info.thinkingChunks)) state.thinkingChunks = info.thinkingChunks;
+    if (Number.isFinite(info.answerChunks)) state.answerChunks = info.answerChunks;
+    if (Number.isFinite(info.thinkingMs)) state.thinkingMs = info.thinkingMs;
+    if (Number.isFinite(info.answerMs)) state.answerMs = info.answerMs;
+    scheduleDraw();
+  }
+
+  function renderHeatmap(data) {
+    const info = resizeCanvas(elements.heatmapCanvas);
+    if (!info || !data?.ok || !Array.isArray(data.values)) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+    const rows = data.rows || 1;
+    const cols = data.cols || 1;
+    const maxAbs = Math.max(1e-6, Math.abs(data.min || 0), Math.abs(data.max || 0));
+    const cw = w / cols;
+    const ch = h / rows;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const v = data.values[r * cols + c] || 0;
+        const n = Math.max(-1, Math.min(1, v / maxAbs));
+        if (n >= 0) {
+          const k = n;
+          ctx.fillStyle = `rgb(${Math.round(20 + 210 * k)},${Math.round(28 + 110 * k)},${Math.round(34 + 78 * k)})`;
+        } else {
+          const k = -n;
+          ctx.fillStyle = `rgb(${Math.round(20 + 59 * k)},${Math.round(28 + 148 * k)},${Math.round(34 + 198 * k)})`;
+        }
+        ctx.fillRect(c * cw, r * ch, Math.ceil(cw), Math.ceil(ch));
+      }
+    }
+    if (elements.heatmapMeta) {
+      elements.heatmapMeta.textContent = `${data.name} · ${data.dtype} · [${data.dims?.join('×')}] · range [${fmt(data.min, 4)}, ${fmt(data.max, 4)}] · approximate`;
+    }
+  }
+
+  function drawHeader() {
+    if (elements.badge) {
+      elements.badge.textContent = 'CAPTURE: ' + String(state.capture || 'off').toUpperCase();
+      elements.badge.className = 'xray-cap-badge mode-' + (state.capture || 'off');
+    }
+    if (elements.shape) {
+      elements.shape.textContent = state.nLayers > 0
+        ? `${state.nLayers} layers × ${state.hiddenSize || '—'} hidden`
+        : 'Awaiting first run (graph dimensions probed automatically)';
+    }
+    if (elements.liveSummary) {
+      const cacheStr = state.cachedTokens != null
+        ? `Cache: ${state.cachedTokens} cached / ${state.promptProcessed ?? '—'} eval`
+        : 'Cache: —';
+      const prefillStr = state.phase === 'Prefill' && state.prefillTotal
+        ? ` · Prefill ${state.prefillProcessed ?? 0}/${state.prefillTotal}`
+        : '';
+      const flags = state.capture === 'full'
+        ? ` [${state.lensEnabled ? 'Lens' : 'NoLens'}${state.matmulEnabled ? '+Matmul' : ''}${state.attnResidualEnabled ? '+AttnRes' : ''}]`
+        : '';
+      const subTag = state.phase === 'Decode' && state.subphase ? ` (${state.subphase})` : '';
+      elements.liveSummary.textContent =
+        `Phase: ${state.phase || 'idle'}${subTag}${prefillStr} · Token #${state.tokenIdx || 0} · ` +
+        `Observer speed: ${state.tps != null ? state.tps.toFixed(1) + ' tok/s' : '—'}${flags} · ${cacheStr} · Dropped: ${state.dropped}`;
+    }
+    if (elements.loopDiagram) {
+      const activeKey = state.phase === 'Prefill'
+        ? 'prefill'
+        : state.phase === 'Complete'
+          ? 'stop'
+          : state.phase === 'Decode'
+            ? (state.subphase === 'thinking' ? 'thinking' : state.subphase === 'answering' ? 'answering' : 'forward')
+            : '';
+      for (const node of elements.loopDiagram.querySelectorAll('[data-loop]')) {
+        const k = node.dataset.loop;
+        node.classList.toggle('active', k === activeKey || (state.phase === 'Decode' && k === 'forward'));
+      }
+      if (elements.loopMeta) {
+        const tStr = state.thinkingMs != null ? ` · think ${state.thinkingChunks} (${(state.thinkingMs / 1000).toFixed(1)}s)` : '';
+        const aStr = state.answerMs != null ? ` · answer ${state.answerChunks} (${(state.answerMs / 1000).toFixed(1)}s)` : '';
+        elements.loopMeta.textContent = `iter ${state.tokenIdx || 0}${tStr}${aStr} · outer loop: no harness connected`;
+      }
+    }
+    if (elements.caps) {
+      if (!state.capabilities.length) {
+        elements.caps.textContent = 'Capabilities will populate on first run_start.';
+      } else {
+        elements.caps.replaceChildren();
+        for (const cap of state.capabilities) {
+          const pill = document.createElement('span');
+          pill.className = 'xray-cap-pill ' + (cap.available ? 'ok' : 'missing');
+          pill.textContent = cap.name + (cap.available ? '' : ' · n/a');
+          pill.title = cap.available ? `${cap.name}: detected in compute graph` : (cap.reason || 'not available');
+          elements.caps.append(pill);
+        }
+      }
+    }
+    if (elements.nodeSelect) {
+      const attnOpt = elements.nodeSelect.querySelector('option[value="attn_residual"]');
+      if (attnOpt) attnOpt.disabled = !state.attnResidualEnabled;
+      if (!state.attnResidualEnabled && state.nodeKind !== 'l_out') {
+        state.nodeKind = 'l_out';
+        elements.nodeSelect.value = 'l_out';
+      }
+    }
+  }
+
+  function drawLogitLens() {
+    if (!elements.lensRows) return;
+    if (elements.lensStatus) {
+      elements.lensStatus.textContent = state.lensEnabled
+        ? `${state.lensByLayer.size} sampled layers · token #${state.tokenIdx || 0}`
+        : 'Off (enable Full mode + Logit Lens)';
+    }
+    if (!state.lensEnabled) {
+      elements.lensRows.textContent = 'Logit Lens is off. Enable Full capture mode + Logit Lens (GPU) and restart X-Ray.';
+      return;
+    }
+    if (!state.lensByLayer.size) {
+      elements.lensRows.textContent = 'Waiting for single-token decode Logit Lens events…';
+      return;
+    }
+    const layers = [...state.lensByLayer.keys()].sort((a, b) => a - b);
+    elements.lensRows.replaceChildren();
+    for (const layer of layers) {
+      const entry = state.lensByLayer.get(layer);
+      const row = document.createElement('div');
+      row.className = 'xray-lens-row';
+      const tag = document.createElement('span');
+      tag.className = 'xray-lens-layer';
+      tag.textContent = 'L' + String(layer).padStart(2, '0');
+      row.append(tag);
+      const guesses = document.createElement('div');
+      guesses.className = 'xray-lens-guesses';
+      for (const g of (entry?.top || []).slice(0, 5)) {
+        const pill = document.createElement('span');
+        pill.className = 'xray-lens-pill';
+        const pct = Number.isFinite(g.p) ? Math.round(g.p * 100) : 0;
+        const cleanTok = String(g.token || '').replace(/\n/g, '↵').replace(/\t/g, '→') || '·';
+        pill.textContent = `${cleanTok} ${pct}%`;
+        pill.style.borderColor = pct >= 50 ? '#4fb0e8' : '#26343c';
+        guesses.append(pill);
+      }
+      row.append(guesses);
+      elements.lensRows.append(row);
+    }
+  }
+
+  function drawLayerStrip() {
+    const info = resizeCanvas(elements.layerCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    const useReplay = state.replayActive && state.recorded;
+    const rows = useReplay
+      ? [...(state.nodeKind === 'attn_residual' ? state.recorded.layersAttn : state.recorded.layersLOut).values()].reduce((arr, r) => { arr[r.layer] = r; return arr; }, [])
+      : (state.nodeKind === 'attn_residual' ? state.layersAttn : state.layersLOut);
+    const count = Math.max(state.nLayers, rows.length);
+
+    const isTopicSep = state.metric === 'topic_sep';
+    const isContrast = state.metric === 'contrast';
+
+    if (isTopicSep) {
+      if (!state.topicSepByLayer.size) {
+        drawCenteredNote(ctx, w, h, 'Per-layer Topic Separation not measured yet.', 'Click Probe Landmarks in Full mode to compute cosine separation across layers.');
+        return;
+      }
+      drawScalarLayerSeries(ctx, w, h, count, (i) => state.topicSepByLayer.get(i), 'Topic separation (mean pairwise cosine dist)');
+      return;
+    }
+    if (isContrast) {
+      if (!state.contrastResult?.byLayer?.size) {
+        drawCenteredNote(ctx, w, h, 'Contrast Probe (A vs B) not run yet.', 'Use the Contrast Probe bar below in Full mode to measure per-layer divergence.');
+        return;
+      }
+      drawScalarLayerSeries(ctx, w, h, count, (i) => state.contrastResult.byLayer.get(i)?.cosineDist, `Contrast (${state.contrastResult.labelA} vs ${state.contrastResult.labelB}) · cosine dist`);
+      return;
+    }
+
+    if (state.capture === 'off') {
+      drawCenteredNote(ctx, w, h, 'Layer statistics unavailable in Off mode.', 'Switch Capture mode to Light or Full and restart X-Ray.');
+      return;
+    }
+    if (!count || rows.every((r) => !r)) {
+      drawCenteredNote(ctx, w, h, 'Waiting for live decode layer events…', 'Click Test message or send a prompt below.');
+      return;
+    }
+
+    const padL = 44, padR = 12, padT = 16, padB = 26;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+
+    let maxVal = 1e-6;
+    for (let i = 0; i < count; i++) {
+      const r = rows[i];
+      if (!r) continue;
+      const v = Number(r[state.metric]);
+      if (Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+
+    // Horizontal guide lines
+    ctx.strokeStyle = '#1b242a';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'right';
+    for (let g = 0; g <= 3; g++) {
+      const frac = g / 3;
+      const y = padT + plotH * (1 - frac);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillText((maxVal * frac).toFixed(maxVal >= 10 ? 1 : 2), padL - 6, y + 3);
+    }
+
+    const step = plotW / count;
+    const barW = Math.max(2, step - 1.5);
+    for (let i = 0; i < count; i++) {
+      const r = rows[i];
+      const x = padL + i * step;
+      if (r && Number.isFinite(r[state.metric])) {
+        const normFrac = Math.max(0, Math.min(1, r[state.metric] / maxVal));
+        const bh = Math.max(2, normFrac * plotH);
+        const y = padT + plotH - bh;
+        const isCursor = useReplay && i === state.replayLayer;
+        const isFuture = useReplay && i > state.replayLayer;
+        ctx.fillStyle = (i === state.hoverLayer || isCursor) ? '#ffffff' : lerpColor(normFrac);
+        ctx.globalAlpha = isFuture ? 0.2 : 1.0;
+        ctx.fillRect(x, y, barW, bh);
+        ctx.globalAlpha = 1.0;
+      } else {
+        ctx.fillStyle = '#182127';
+        ctx.fillRect(x, padT + plotH - 2, barW, 2);
+      }
+      if (i === 0 || i === count - 1 || i % 8 === 0) {
+        ctx.fillStyle = '#6f7a80';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(i), x + barW / 2, h - 8);
+      }
+      const attnType = state.layerAttnType.get(i);
+      if (attnType) {
+        ctx.fillStyle = attnType === 'full' ? '#4fb0e8' : '#3a4952';
+        ctx.fillRect(x, padT + plotH + 2, barW, 3);
+      }
+    }
+
+    // Hover / Replay readout
+    if (elements.layerReadout) {
+      const inspectIdx = state.hoverLayer >= 0 ? state.hoverLayer : (useReplay ? state.replayLayer : state.activeLayer);
+      const r = inspectIdx >= 0 ? rows[inspectIdx] : null;
+      const attnTag = inspectIdx >= 0 && state.layerAttnType.has(inspectIdx)
+        ? (state.layerAttnType.get(inspectIdx) === 'full' ? ' · Full attn' : ' · Linear/SSM')
+        : '';
+      elements.layerReadout.textContent = r
+        ? `${useReplay ? '[REPLAY] ' : ''}Layer ${r.layer} (${state.nodeKind}${attnTag}) · norm ${fmt(r.norm)} · mean ${fmt(r.mean, 4)} · std ${fmt(r.std, 3)} · max|x| ${fmt(r.max_abs)} · ${fmt(r.ms, 2)} ms`
+        : 'Hover a layer bar for exact statistics.';
+    }
+  }
+
+  function drawScalarLayerSeries(ctx, w, h, count, getter, title) {
+    const padL = 44, padR = 12, padT = 16, padB = 26;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    let maxVal = 1e-6;
+    for (let i = 0; i < count; i++) {
+      const v = getter(i);
+      if (Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+    ctx.strokeStyle = '#1b242a';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'right';
+    for (let g = 0; g <= 3; g++) {
+      const frac = g / 3;
+      const y = padT + plotH * (1 - frac);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillText((maxVal * frac).toFixed(3), padL - 6, y + 3);
+    }
+    const step = plotW / Math.max(1, count);
+    const barW = Math.max(2, step - 1.5);
+    for (let i = 0; i < count; i++) {
+      const v = getter(i);
+      const x = padL + i * step;
+      if (Number.isFinite(v)) {
+        const frac = Math.max(0, Math.min(1, v / maxVal));
+        const bh = Math.max(2, frac * plotH);
+        ctx.fillStyle = i === state.hoverLayer ? '#ffffff' : lerpColor(frac);
+        ctx.fillRect(x, padT + plotH - bh, barW, bh);
+      }
+      if (i === 0 || i === count - 1 || i % 8 === 0) {
+        ctx.fillStyle = '#6f7a80';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(i), x + barW / 2, h - 8);
+      }
+      const attnType = state.layerAttnType.get(i);
+      if (attnType) {
+        ctx.fillStyle = attnType === 'full' ? '#4fb0e8' : '#3a4952';
+        ctx.fillRect(x, padT + plotH + 2, barW, 3);
+      }
+    }
+    if (elements.layerReadout) {
+      const idx = state.hoverLayer >= 0 ? state.hoverLayer : (state.contrastResult?.peakLayer ?? 0);
+      const val = getter(idx);
+      const attnTag = state.layerAttnType.has(idx) ? (state.layerAttnType.get(idx) === 'full' ? ' · Full attn' : ' · Linear/SSM') : '';
+      elements.layerReadout.textContent = Number.isFinite(val)
+        ? `${title} · Layer ${idx}${attnTag}: ${val.toFixed(4)}`
+        : `${title} · Hover a layer bar for exact value.`;
+    }
+  }
+
+  function drawVector3d() {
+    const info = resizeCanvas(elements.vecCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    if (state.capture !== 'full') {
+      drawCenteredNote(ctx, w, h, '3D Vector Path requires Full capture mode.', 'Switch Capture mode to Full and restart X-Ray.');
+      return;
+    }
+    if (!state.trails.length && !state.landmarks.length) {
+      drawCenteredNote(ctx, w, h, 'Waiting for vec_sample events…', 'Drag to orbit once tokens stream, or click Probe Landmarks.');
+      return;
+    }
+
+    const to3d = (vec) => (state.pca ? projectPca3d(state.pca, vec) : [vec[0] || 0, vec[1] || 0, vec[2] || 0]);
+
+    const useReplay = state.replayActive && state.recorded;
+    const sourceTrails = useReplay
+      ? [{
+        tokenIdx: state.recorded.tokenIdx,
+        points: new Map(
+          [...(state.nodeKind === 'attn_residual' ? state.recorded.vecsAttn : state.recorded.vecsLOut).entries()]
+            .filter(([layer]) => layer <= state.replayLayer)
+        ),
+      }]
+      : state.trails;
+
+    // Project trails and compute robust bounding scale across trails + landmarks
+    let maxCoord = 1e-4;
+    const projectedTrails = [];
+    for (const trail of sourceTrails) {
+      const pts = new Map();
+      for (const [layer, vec] of trail.points.entries()) {
+        const p3 = to3d(vec);
+        pts.set(layer, p3);
+        maxCoord = Math.max(maxCoord, Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2]));
+      }
+      projectedTrails.push({ tokenIdx: trail.tokenIdx, points: pts });
+    }
+    for (const lm of state.landmarks) {
+      maxCoord = Math.max(maxCoord, Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1]), Math.abs(lm.centroid[2]));
+      for (const p3 of lm.cloud) {
+        maxCoord = Math.max(maxCoord, Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2]));
+      }
+    }
+
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const scale = Math.min(w, h) * 0.36 * state.zoom;
+    const cx = w * 0.5, cyScreen = h * 0.52;
+
+    const project = (x, y, z) => {
+      const nx = x / maxCoord, ny = y / maxCoord, nz = z / maxCoord;
+      const rx = nx * cy - nz * sy;
+      const rz = nx * sy + nz * cy;
+      const ry = ny * cp - rz * sp;
+      const rz2 = ny * sp + rz * cp;
+      const persp = 2.6 / (2.6 - rz2 * 0.65);
+      return { sx: cx + rx * scale * persp, sy: cyScreen - ry * scale * persp, depth: rz2 };
+    };
+
+    // Draw subtle 3D axes
+    const origin = project(0, 0, 0);
+    const axes = state.pca
+      ? [
+        { v: [maxCoord, 0, 0], label: 'PC1', color: '#355060' },
+        { v: [0, maxCoord, 0], label: 'PC2', color: '#355060' },
+        { v: [0, 0, maxCoord], label: 'PC3', color: '#355060' },
+      ]
+      : [
+        { v: [maxCoord, 0, 0], label: 'p0', color: '#355060' },
+        { v: [0, maxCoord, 0], label: 'p1', color: '#355060' },
+        { v: [0, 0, maxCoord], label: 'p2', color: '#355060' },
+      ];
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.lineWidth = 1;
+    for (const ax of axes) {
+      const end = project(ax.v[0], ax.v[1], ax.v[2]);
+      ctx.strokeStyle = ax.color;
+      ctx.beginPath(); ctx.moveTo(origin.sx, origin.sy); ctx.lineTo(end.sx, end.sy); ctx.stroke();
+      ctx.fillStyle = '#6f7a80';
+      ctx.textAlign = 'left';
+      ctx.fillText(ax.label, end.sx + 4, end.sy + 3);
+    }
+
+    // Draw Topic Landmarks (clouds + labeled centroids)
+    for (const lm of state.landmarks) {
+      ctx.fillStyle = lm.color;
+      ctx.globalAlpha = 0.22;
+      for (const p3 of lm.cloud) {
+        const pt = project(p3[0], p3[1], p3[2]);
+        ctx.beginPath();
+        ctx.arc(pt.sx, pt.sy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      const cp3 = project(lm.centroid[0], lm.centroid[1], lm.centroid[2]);
+      ctx.strokeStyle = lm.color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cp3.sx, cp3.sy, 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = lm.color;
+      ctx.beginPath();
+      ctx.arc(cp3.sx, cp3.sy, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(lm.label, cp3.sx + 9, cp3.sy + 3);
+    }
+
+    // Draw Contrast Probe A vs B divergence vector at peak layer (if probed)
+    if (state.contrastResult && state.contrastResult.peakLayer >= 0) {
+      const peak = state.contrastResult.byLayer.get(state.contrastResult.peakLayer);
+      if (peak?.meanA && peak?.meanB) {
+        const pA = to3d(peak.meanA);
+        const pB = to3d(peak.meanB);
+        const sA = project(pA[0], pA[1], pA[2]);
+        const sB = project(pB[0], pB[1], pB[2]);
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = '#ff9f68';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(sA.sx, sA.sy); ctx.lineTo(sB.sx, sB.sy); ctx.stroke();
+        ctx.restore();
+
+        for (const [pt, label, col] of [[sA, `A: ${state.contrastResult.labelA}`, '#4fd1c5'], [sB, `B: ${state.contrastResult.labelB}`, '#f56565']]) {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(pt.sx, pt.sy - 6); ctx.lineTo(pt.sx + 6, pt.sy);
+          ctx.lineTo(pt.sx, pt.sy + 6); ctx.lineTo(pt.sx - 6, pt.sy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(`${label} (L${state.contrastResult.peakLayer})`, pt.sx + 8, pt.sy + 3);
+        }
+      }
+    }
+
+    // Draw trails (oldest faded -> newest bright)
+    const nTrails = projectedTrails.length;
+    for (let tIdx = 0; tIdx < nTrails; tIdx++) {
+      const trail = projectedTrails[tIdx];
+      const isNewest = tIdx === nTrails - 1;
+      const alpha = isNewest ? 1.0 : 0.14 + 0.16 * (tIdx / Math.max(1, nTrails - 1));
+      const keys = [...trail.points.keys()].sort((a, b) => a - b);
+      if (keys.length < 2) continue;
+
+      const totalLayers = Math.max(1, state.nLayers - 1);
+      for (let i = 1; i < keys.length; i++) {
+        const p0 = trail.points.get(keys[i - 1]);
+        const p1 = trail.points.get(keys[i]);
+        const a = project(p0[0], p0[1], p0[2]);
+        const b = project(p1[0], p1[1], p1[2]);
+        const frac = keys[i] / totalLayers;
+        ctx.strokeStyle = isNewest ? lerpColor(frac) : `rgba(79,176,232,${alpha.toFixed(2)})`;
+        ctx.lineWidth = isNewest ? 2.0 : 1.0;
+        ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+      }
+
+      if (isNewest) {
+        const firstKey = keys[0];
+        const lastKey = keys[keys.length - 1];
+        for (const k of keys) {
+          const p = trail.points.get(k);
+          const pt = project(p[0], p[1], p[2]);
+          const frac = k / totalLayers;
+          const isHead = useReplay && k === lastKey;
+          ctx.fillStyle = isHead ? '#ffffff' : lerpColor(frac);
+          ctx.beginPath();
+          ctx.arc(pt.sx, pt.sy, isHead ? 5.5 : (k === firstKey || k === lastKey ? 4 : 2.1), 0, Math.PI * 2);
+          ctx.fill();
+          if (k === firstKey || k === lastKey) {
+            ctx.fillStyle = '#cfd6dc';
+            ctx.font = '600 9px "IBM Plex Mono", Consolas, monospace';
+            ctx.textAlign = 'left';
+            ctx.fillText(`L${k}`, pt.sx + 6, pt.sy - 4);
+          }
+        }
+      }
+    }
+
+    // Honest projection badge
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    const modeLabel = state.pca
+      ? `PCA 64→3 of measured activations · ${state.landmarks.length} landmarks · ${nTrails} trail(s) · drag to orbit`
+      : `64→3 seeded projection · ${nTrails} token trail(s) · drag to orbit`;
+    ctx.fillText(modeLabel, 10, h - 8);
+  }
+
+  function drawMatmuls() {
+    const info = resizeCanvas(elements.matmulCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    if (state.capture !== 'full') {
+      drawCenteredNote(ctx, w, h, 'Matrix-firing events require Full capture mode.', 'Zero-copy weight names (src[0]) stream in Full mode.');
+      if (elements.matmulList) elements.matmulList.textContent = 'Unavailable outside Full capture mode.';
+      return;
+    }
+
+    const useReplay = state.replayActive && state.recorded;
+    const count = Math.max(state.nLayers, state.matmulHeat.length, 1);
+    const padL = 12, padR = 12, padT = 10, padB = 22;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    const step = plotW / count;
+    const cellW = Math.max(2, step - 1.5);
+
+    for (let i = 0; i < count; i++) {
+      const heat = useReplay ? (i === state.replayLayer ? 1.0 : i < state.replayLayer ? 0.25 : 0) : (state.matmulHeat[i] || 0);
+      const x = padL + i * step;
+      ctx.fillStyle = (useReplay && i === state.replayLayer) ? '#ffffff' : (heat > 0.02 ? lerpColor(heat) : '#182127');
+      ctx.globalAlpha = heat > 0.02 ? (0.35 + 0.65 * heat) : 1;
+      ctx.fillRect(x, padT, cellW, plotH);
+      ctx.globalAlpha = 1;
+      if (i === 0 || i === count - 1 || i % 8 === 0) {
+        ctx.fillStyle = '#6f7a80';
+        ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(i), x + cellW / 2, h - 6);
+      }
+    }
+
+    if (elements.matmulList) {
+      if (useReplay) {
+        const layerMatmuls = state.recorded.matmulsByLayer.get(state.replayLayer) || [];
+        elements.matmulList.textContent = layerMatmuls.length
+          ? layerMatmuls.map((m) => `L${String(m.layer).padStart(2, '0')}  ${m.tensor}${m.node ? '  (' + m.node + ')' : ''}`).join('\n')
+          : `No MUL_MAT records captured for Layer ${state.replayLayer}.`;
+      } else if (!state.matmulRecent.length) {
+        elements.matmulList.textContent = 'Waiting for MUL_MAT events…';
+      } else {
+        elements.matmulList.textContent = state.matmulRecent
+          .map((m) => `L${m.layer >= 0 ? String(m.layer).padStart(2, '0') : '--'}  ${m.tensor}${m.node ? '  (' + m.node + ')' : ''}`)
+          .join('\n');
+      }
+    }
+    if (elements.matmulCount) {
+      elements.matmulCount.textContent = useReplay
+        ? `[REPLAY] Layer ${state.replayLayer} · ${(state.recorded.matmulsByLayer.get(state.replayLayer) || []).length} matmuls`
+        : (state.lastMatmul
+          ? `${state.matmulTotal.toLocaleString()} matmuls · latest: ${state.lastMatmul.tensor}`
+          : '0 matmuls observed');
+    }
+  }
+
+  function drawCenteredNote(ctx, w, h, line1, line2) {
+    ctx.fillStyle = '#8b949b';
+    ctx.font = '12px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(line1, w / 2, h / 2 - 6);
+    if (line2) {
+      ctx.fillStyle = '#6f7a80';
+      ctx.font = '11px "IBM Plex Mono", Consolas, monospace';
+      ctx.fillText(line2, w / 2, h / 2 + 14);
+    }
+  }
+
+  function drawAll() {
+    drawHeader();
+    drawLayerStrip();
+    drawVector3d();
+    drawMatmuls();
+    drawLogitLens();
+  }
+
+  // Wire interactive controls
+  elements.metricSelect?.addEventListener('change', (e) => {
+    state.metric = e.target.value;
+    scheduleDraw();
+  });
+  elements.nodeSelect?.addEventListener('change', (e) => {
+    state.nodeKind = e.target.value;
+    state.trails = [];
+    state.currentTrail = null;
+    scheduleDraw();
+  });
+
+  // Hover on layer strip
+  elements.layerCanvas?.addEventListener('mousemove', (e) => {
+    const rect = elements.layerCanvas.getBoundingClientRect();
+    const count = Math.max(state.nLayers, state.layersLOut.length);
+    if (!count) return;
+    const x = e.clientX - rect.left - 44;
+    const plotW = Math.max(10, rect.width - 56);
+    const idx = Math.floor((x / plotW) * count);
+    const next = idx >= 0 && idx < count ? idx : -1;
+    if (next !== state.hoverLayer) {
+      state.hoverLayer = next;
+      scheduleDraw();
+    }
+  });
+  elements.layerCanvas?.addEventListener('mouseleave', () => {
+    if (state.hoverLayer !== -1) {
+      state.hoverLayer = -1;
+      scheduleDraw();
+    }
+  });
+
+  // Drag-to-orbit on 3D canvas
+  elements.vecCanvas?.addEventListener('mousedown', (e) => {
+    state.dragging = true;
+    state.lastMouse = { x: e.clientX, y: e.clientY };
+  });
+  window.addEventListener('mouseup', () => { state.dragging = false; });
+  window.addEventListener('mousemove', (e) => {
+    if (!state.dragging) return;
+    const dx = e.clientX - state.lastMouse.x;
+    const dy = e.clientY - state.lastMouse.y;
+    state.lastMouse = { x: e.clientX, y: e.clientY };
+    state.yaw += dx * 0.008;
+    state.pitch = Math.max(-1.4, Math.min(1.4, state.pitch + dy * 0.008));
+    scheduleDraw();
+  });
+  elements.vecCanvas?.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    state.zoom = Math.max(0.3, Math.min(6.0, state.zoom * (e.deltaY > 0 ? 0.9 : 1.12)));
+    scheduleDraw();
+  }, { passive: false });
+  elements.vecCanvas?.addEventListener('dblclick', () => {
+    state.yaw = 0.65;
+    state.pitch = 0.35;
+    state.zoom = 1.0;
+    scheduleDraw();
+  });
+
+  // Wire Slow-Mo Layer Replay controls
+  elements.replayToggle?.addEventListener('click', () => {
+    if (!state.recorded) return;
+    state.replayActive = !state.replayActive;
+    state.replayPlaying = false;
+    if (state.replayActive) state.replayLayer = 0;
+    syncReplayUi();
+    scheduleDraw();
+  });
+  elements.replayPlay?.addEventListener('click', () => {
+    if (!state.recorded) return;
+    if (!state.replayActive) { state.replayActive = true; state.replayLayer = 0; }
+    state.replayPlaying = !state.replayPlaying;
+    state.lastTickMs = performance.now();
+    syncReplayUi();
+    scheduleDraw();
+  });
+  elements.replayPrev?.addEventListener('click', () => {
+    if (!state.recorded || state.nLayers <= 0) return;
+    state.replayActive = true;
+    state.replayPlaying = false;
+    state.replayLayer = (state.replayLayer - 1 + state.nLayers) % state.nLayers;
+    syncReplayUi();
+    scheduleDraw();
+  });
+  elements.replayNext?.addEventListener('click', () => {
+    if (!state.recorded || state.nLayers <= 0) return;
+    state.replayActive = true;
+    state.replayPlaying = false;
+    state.replayLayer = (state.replayLayer + 1) % state.nLayers;
+    syncReplayUi();
+    scheduleDraw();
+  });
+  elements.replaySlider?.addEventListener('input', (e) => {
+    if (!state.recorded) return;
+    state.replayActive = true;
+    state.replayPlaying = false;
+    state.replayLayer = Math.max(0, Math.min(state.nLayers - 1, Number(e.target.value) || 0));
+    syncReplayUi();
+    scheduleDraw();
+  });
+  elements.replaySpeed?.addEventListener('change', (e) => {
+    state.replaySpeed = Math.max(1, Number(e.target.value) || 5);
+  });
+
+  window.addEventListener('resize', () => scheduleDraw());
+
+  function startLandmarkProbe() {
+    state.probeBuckets.clear();
+    state.probeByLayer.clear();
+    state.topicSepByLayer.clear();
+    state.activeProbeTopic = null;
+  }
+
+  function beginLandmarkCapture(topic) {
+    state.activeProbeTopic = topic;
+  }
+
+  function endLandmarkCapture() {
+    state.activeProbeTopic = null;
+  }
+
+  function finalizeLandmarks() {
+    state.activeProbeTopic = null;
+    state.topicSepByLayer = computeTopicSeparationByLayer(state.probeByLayer);
+    const allVectors = [];
+    for (const bucket of state.probeBuckets.values()) {
+      for (const v of bucket.vectors) allVectors.push(v);
+    }
+    const pca = fitPca3d(allVectors);
+    if (!pca) {
+      state.pca = null;
+      state.landmarks = [];
+      scheduleDraw();
+      return { ok: false, count: 0 };
+    }
+    const landmarks = [];
+    for (const bucket of state.probeBuckets.values()) {
+      if (!bucket.vectors.length) continue;
+      const cloud = [];
+      let cx = 0, cy = 0, cz = 0;
+      // Sample up to 24 points per topic cloud for crisp rendering
+      const step = Math.max(1, Math.floor(bucket.vectors.length / 24));
+      for (let i = 0; i < bucket.vectors.length; i++) {
+        const p3 = projectPca3d(pca, bucket.vectors[i]);
+        cx += p3[0]; cy += p3[1]; cz += p3[2];
+        if (i % step === 0) cloud.push(p3);
+      }
+      const n = bucket.vectors.length;
+      landmarks.push({
+        id: bucket.topic.id,
+        label: bucket.topic.label,
+        color: bucket.topic.color,
+        centroid: [cx / n, cy / n, cz / n],
+        cloud,
+        sampleCount: n,
+      });
+    }
+    state.pca = pca;
+    state.landmarks = landmarks;
+    scheduleDraw();
+    return { ok: true, count: landmarks.length };
+  }
+
+  function clearLandmarks() {
+    state.pca = null;
+    state.landmarks = [];
+    state.probeBuckets.clear();
+    state.probeByLayer.clear();
+    state.topicSepByLayer.clear();
+    state.activeProbeTopic = null;
+    scheduleDraw();
+  }
+
+  function startContrastProbe() {
+    state.contrastByLayerA.clear();
+    state.contrastByLayerB.clear();
+    state.contrastSide = null;
+    state.contrastResult = null;
+  }
+
+  function beginContrastCapture(side) {
+    state.contrastSide = side;
+  }
+
+  function endContrastCapture() {
+    state.contrastSide = null;
+  }
+
+  function finalizeContrastProbe(labelA = 'Set A', labelB = 'Set B') {
+    state.contrastSide = null;
+    const div = computeContrastDivergence(state.contrastByLayerA, state.contrastByLayerB);
+    if (!div.byLayer.size) {
+      state.contrastResult = null;
+      scheduleDraw();
+      return { ok: false };
+    }
+    state.contrastResult = { ...div, labelA, labelB };
+    state.metric = 'contrast';
+    if (elements.metricSelect) elements.metricSelect.value = 'contrast';
+    scheduleDraw();
+    return { ok: true, peakLayer: div.peakLayer, peakCosine: div.peakCosine, layersMeasured: div.byLayer.size };
+  }
+
+  function clearContrastProbe() {
+    state.contrastByLayerA.clear();
+    state.contrastByLayerB.clear();
+    state.contrastSide = null;
+    state.contrastResult = null;
+    scheduleDraw();
+  }
+
+  return {
+    onEvent, setStatus, onPromptStream, renderHeatmap, resetRun, redraw: scheduleDraw,
+    startLandmarkProbe, beginLandmarkCapture, endLandmarkCapture, finalizeLandmarks, clearLandmarks,
+    startContrastProbe, beginContrastCapture, endContrastCapture, finalizeContrastProbe, clearContrastProbe,
+  };
+}

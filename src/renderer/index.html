@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLM Inference Visualizer</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar" id="topbar">
+    <div class="statusline"><span id="statusline">starting…</span><button class="scanbtn" id="scanbtn">scan engines</button></div>
+    <div class="mode-line"><span class="mode-badge">ATTACH MODE</span><span id="data-note">Read-only engine metrics; no automatic generation.</span></div>
+    <div class="stats" id="stats"></div>
+  </header>
+  <main id="main">
+    <nav class="tabs" id="tabs">
+      <button class="tab active" id="tab-layers" data-tab="layers">Model layers</button>
+      <button class="tab" id="tab-xray" data-tab="xray">Live X-Ray</button>
+      <button class="tab" id="tab-ops" data-tab="ops">Operations</button>
+    </nav>
+    <section class="panel" id="panel-layers">
+      <div class="inventory" id="inventory"></div>
+      <aside class="controls" id="controls">
+        <h3>Engine</h3>
+        <div id="engines" class="engine-list"><span class="muted">No engine detected</span></div>
+        <label class="field-label" for="observation-mode">Observation mode</label>
+        <select id="observation-mode"><option value="off">Off · no engine metrics</option><option value="light" selected>Light · API counters</option><option value="full" disabled>Full · X-Ray host required</option></select>
+        <label class="field-label" for="model-select">Loaded model</label>
+        <select id="model-select" disabled><option>Connect to an engine</option></select>
+        <details class="settings-panel" open>
+          <summary>Engine settings</summary>
+          <div id="engine-settings" class="settings-rows"><span class="muted">Select an engine process.</span></div>
+          <label class="field-label" for="api-key">Optional API key</label>
+          <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="Enter key; saved encrypted">
+          <button class="action" id="save-api-key">Save key with safeStorage</button>
+          <button class="action secondary" id="use-key-file" disabled>Use this key file</button>
+          <p id="key-state" class="muted small">Key status unavailable until an engine is selected.</p>
+        </details>
+        <section class="xray-panel" aria-labelledby="xray-heading">
+          <h3 id="xray-heading">Run with X-Ray</h3>
+          <div class="xray-vram-first">
+            <b>Free VRAM</b>
+            <span id="xray-vram">Checking VRAM…</span>
+            <button class="action secondary" id="xray-refresh-vram">Refresh</button>
+          </div>
+          <p id="xray-vram-warning" class="xray-warning" hidden></p>
+          <label class="field-label" for="xray-model">GGUF model</label>
+          <div class="xray-pick-row"><button class="action secondary" id="xray-choose-model">Choose .gguf</button></div>
+          <div id="xray-model" class="xray-path muted">No model selected.</div>
+          <label class="field-label" for="xray-server-path">llama-server executable</label>
+          <input id="xray-server-path" type="text" spellcheck="false" value="" placeholder="Path to patched llama-server.exe">
+          <button class="action secondary" id="xray-browse-server">Browse for server</button>
+          <div class="xray-grid">
+            <label>Context size<input id="xray-context" type="number" min="128" max="1048576" step="128" value="4096"></label>
+            <label>GPU layers<input id="xray-gpu-layers" type="number" min="-1" max="4096" step="1" value="99"></label>
+          </div>
+          <label class="field-label" for="xray-capture-mode">Capture mode <span class="muted">(stop server to change)</span></label>
+          <select id="xray-capture-mode" class="xray-select">
+            <option value="off">Off · counters &amp; phases only</option>
+            <option value="light" selected>Light · per-layer stats (~7% cost)</option>
+            <option value="full">Full · 3D vector path + Lens (~15–25% cost)</option>
+          </select>
+          <div class="xray-full-opts" id="xray-full-opts">
+            <label title="Run GPU Logit Lens on 6 sampled layers (Full mode)"><input id="xray-opt-lens" type="checkbox" checked> Logit Lens (GPU)</label>
+            <label title="Stream ~500 MUL_MAT weight names per token (slower)"><input id="xray-opt-matmul" type="checkbox"> Stream matmuls</label>
+            <label title="Also copy attn_residual-N vectors (2x GPU copies)"><input id="xray-opt-attn" type="checkbox"> attn_residual</label>
+          </div>
+          <label class="xray-token-option"><input id="xray-token-ids" type="checkbox"> Include token IDs</label>
+          <p id="xray-token-warning" class="xray-warning">Token IDs can be decoded back into text. Leave this off unless you need them.</p>
+          <div class="xray-buttons">
+            <button class="action" id="xray-start">Run with X-Ray</button>
+            <button class="action secondary" id="xray-stop" disabled>Stop</button>
+            <button class="action secondary" id="xray-test" disabled>Test message</button>
+          </div>
+          <div id="xray-status" class="xray-status">X-Ray is stopped.</div>
+          <div class="xray-metrics">
+            <div><span>Phase</span><b id="xray-phase">not available</b></div>
+            <div><span>Capture mode</span><b id="xray-capture-label">not available</b></div>
+            <div><span>Prompt tokens</span><b id="xray-prompt-count">not available</b></div>
+            <div><span>Cached / eval</span><b id="xray-cache-count">not available</b></div>
+            <div><span>Generated tokens</span><b id="xray-count">not available</b></div>
+            <div><span>Live speed</span><b id="xray-speed">not available</b></div>
+            <div><span>Final count</span><b id="xray-final-count">not available</b></div>
+            <div><span>Dropped events</span><b id="xray-dropped">not available</b></div>
+            <div><span>Token IDs</span><b id="xray-token-mode">not available</b></div>
+          </div>
+          <details class="xray-log-panel">
+            <summary>Diagnostics · recent server output</summary>
+            <pre id="xray-log">No server output.</pre>
+          </details>
+        </section>        <details class="diagnostics-panel">
+          <summary>Diagnostics <span id="diagnostic-summary">0 of 0 endpoints OK</span></summary>
+          <div id="performance-summary" class="muted small">Performance instrumentation awaiting samples.</div>
+          <button class="action secondary" id="export-diagnostics">Export diagnostics</button>
+          <div id="diagnostics" class="diagnostics-list"><span class="muted">No endpoints probed yet.</span></div>
+          <h4>Trigger history</h4>
+          <div id="triggers" class="trigger-list"><span class="muted">No system triggers recorded.</span></div>
+        </details>
+        <details class="collector-panel" open>
+          <summary>System collectors <span id="safe-mode-badge"></span></summary>
+          <div class="collector-switches">
+            <label><input type="checkbox" data-collector="vram" checked> VRAM</label>
+            <label><input type="checkbox" data-collector="ram" checked> RAM</label>
+            <label><input type="checkbox" data-collector="battery" checked> Battery / power</label>
+            <label><input type="checkbox" data-collector="devices" checked> Device enumeration</label>
+            <label><input type="checkbox" data-collector="processScan" checked> Process scan</label>
+          </div>
+        </details>
+        <div class="divider"></div>
+        <h3>GGUF inventory</h3>
+        <button class="action" id="choose-gguf">Choose GGUF file</button>
+        <button class="action secondary" id="scan-models">Scan common model folders</button>
+        <select id="gguf-select" hidden></select>
+        <p class="muted small" id="gguf-roots">LM Studio, Hugging Face cache, Unsloth, and ~/models</p>
+        <div class="divider"></div>
+        <h3>Measure a request</h3>
+        <textarea id="prompt" rows="4" placeholder="Enter a prompt. The app sends it only when you click Measure."></textarea>
+        <button class="action" id="measure" disabled>Measure request</button>
+        <p class="muted small">This generates text on the selected engine. No probe runs automatically.</p>
+        <div id="capabilities" class="capabilities"></div>
+      </aside>
+    </section>
+    <section class="panel off" id="panel-xray">
+      <div class="xray-live-wrap">
+        <div class="xray-live-head">
+          <div class="xray-live-title">
+            <span id="xray-live-badge" class="xray-cap-badge mode-off">CAPTURE: OFF</span>
+            <span id="xray-live-shape" class="muted small">Awaiting first run (graph dimensions probed automatically)</span>
+          </div>
+          <div id="xray-live-summary" class="xray-live-summary">Phase: idle · Token #0 · Speed: — · Cache: — · Dropped: 0</div>
+          <div id="xray-loop-diagram" class="xray-loop-bar">
+            <span class="loop-label">Inner loop:</span>
+            <span class="loop-node" data-loop="prefill">Prefill</span><span class="loop-arrow">→</span>
+            <span class="loop-node" data-loop="forward">Forward (0..N)</span><span class="loop-arrow">→</span>
+            <span class="loop-node" data-loop="thinking">Thinking</span><span class="loop-arrow">/</span>
+            <span class="loop-node" data-loop="answering">Answering</span><span class="loop-arrow">→</span>
+            <span class="loop-node" data-loop="stop">Stop</span>
+            <span id="xray-loop-meta" class="muted small">iter 0 · outer loop: no harness connected</span>
+          </div>
+          <div id="xray-live-caps" class="xray-cap-pills">Capabilities will populate on first run_start.</div>
+          <div class="xray-prompt-bar">
+            <input id="xray-prompt-input" type="text" placeholder="Send a chat message to the running X-Ray server (never saved to disk)…">
+            <label class="xray-max-label" for="xray-prompt-max">Max tokens<input id="xray-prompt-max" type="number" min="1" max="4096" value="96" title="Max generated tokens"></label>
+            <label class="xray-auto-label" title="Omit max_tokens so the model finishes its full train of thought until EOS"><input id="xray-prompt-auto" type="checkbox"> Until EOS</label>
+            <label class="xray-auto-label" title="Toggle chat_template_kwargs.enable_thinking for reasoning models"><input id="xray-prompt-thinking" type="checkbox" checked> Thinking</label>
+            <button class="action" id="xray-prompt-send" disabled>Send to X-Ray</button>
+            <button class="action secondary" id="xray-prompt-cancel" disabled>Cancel</button>
+          </div>
+          <details id="xray-thinking-panel" class="xray-thinking-box" hidden>
+            <summary>Model thinking <span class="muted">(ephemeral · never saved or logged)</span></summary>
+            <pre id="xray-thinking-output" class="xray-response-output"></pre>
+          </details>
+          <div class="xray-response-box">
+            <div class="xray-response-head">
+              <span>Model output <span class="muted">(ephemeral · never saved or logged)</span></span>
+              <button class="action secondary xray-clear-btn" id="xray-response-clear">Clear</button>
+            </div>
+            <pre id="xray-response-output" class="xray-response-output">No response yet. Send a prompt above to see the model's output here.</pre>
+          </div>
+        </div>
+        <div class="xray-card xray-layer-card">
+          <div class="xray-card-head">
+            <h3>Live Layer Strip <span class="muted small">(single-token decode)</span></h3>
+            <div class="xray-card-controls">
+              <select id="xray-layer-metric">
+                <option value="norm" selected>L2 norm</option>
+                <option value="max_abs">Max |x|</option>
+                <option value="std">Std dev</option>
+                <option value="ms">Layer ms</option>
+                <option value="topic_sep">Topic sep (cos)</option>
+                <option value="contrast">Contrast A vs B</option>
+              </select>
+              <select id="xray-layer-node">
+                <option value="l_out" selected>l_out (post-MLP)</option>
+                <option value="attn_residual" disabled>attn_residual (Full only)</option>
+              </select>
+            </div>
+          </div>
+          <div id="xray-layer-readout" class="xray-readout">Hover a layer bar for exact statistics.</div>
+          <div class="xray-replay-bar">
+            <button class="action secondary xray-clear-btn" id="xray-replay-toggle" disabled>Step Replay</button>
+            <button class="action secondary xray-clear-btn" id="xray-replay-play" disabled>Play</button>
+            <button class="action secondary xray-clear-btn" id="xray-replay-prev" disabled>-1</button>
+            <button class="action secondary xray-clear-btn" id="xray-replay-next" disabled>+1</button>
+            <input id="xray-replay-slider" type="range" min="0" max="63" value="0" disabled>
+            <select id="xray-replay-speed" title="Replay speed">
+              <option value="2">2 L/s</option>
+              <option value="5" selected>5 L/s</option>
+              <option value="12">12 L/s</option>
+            </select>
+            <span id="xray-replay-label" class="muted small">No token recorded yet</span>
+          </div>
+          <canvas id="xray-layer-canvas" class="xray-canvas"></canvas>
+        </div>
+        <div class="xray-live-grid">
+          <div class="xray-card" id="xray-vec-card">
+            <div class="xray-card-head">
+              <h3>3D Vector Path <span class="muted small">(64→3 projection · interpretive · dbl-click reset)</span></h3>
+              <div class="xray-card-controls">
+                <span id="xray-landmark-status" class="muted small"></span>
+                <button class="action secondary xray-clear-btn" id="xray-probe-landmarks" disabled title="Run 9 short topic prompts in Full mode to map real PCA landmarks">Probe Landmarks</button>
+                <button class="action secondary xray-clear-btn" id="xray-clear-landmarks" hidden>Clear</button>
+                <button class="action secondary xray-clear-btn" id="xray-vec-expand">Expand</button>
+              </div>
+            </div>
+            <div class="xray-topic-add-bar">
+              <input id="xray-custom-topic" type="text" placeholder="Add a custom topic landmark (e.g. Cooking, Physics, Gaming)…">
+              <button class="action secondary xray-clear-btn" id="xray-add-topic" disabled>Add topic</button>
+            </div>
+            <canvas id="xray-vec-canvas" class="xray-canvas"></canvas>
+          </div>
+          <div class="xray-card">
+            <div class="xray-card-head">
+              <h3>Matrices Firing <span class="muted small">(zero-copy weight names · opt-in)</span></h3>
+              <span id="xray-matmul-count" class="muted small">0 matmuls observed</span>
+            </div>
+            <canvas id="xray-matmul-canvas" class="xray-canvas xray-canvas-sm"></canvas>
+            <pre id="xray-matmul-list" class="xray-matmul-list">Enable "Stream matmuls" in Full mode to observe live MUL_MAT order.</pre>
+          </div>
+        </div>
+        <div class="xray-live-grid">
+          <div class="xray-card">
+            <div class="xray-card-head">
+              <h3>Logit Lens <span class="muted small">(interpretive · what the model is leaning toward per layer)</span></h3>
+              <span id="xray-lens-status" class="muted small">Enable Full mode + Logit Lens</span>
+            </div>
+            <div id="xray-lens-rows" class="xray-lens-rows"><span class="muted small">Waiting for GPU Logit Lens events…</span></div>
+          </div>
+          <div class="xray-card">
+            <div class="xray-card-head">
+              <h3>Weight Heatmap <span class="muted small">(approximate, from quantized weights · on click)</span></h3>
+              <span id="xray-heatmap-meta" class="muted small">No tensor inspected</span>
+            </div>
+            <div class="xray-topic-add-bar">
+              <input id="xray-heatmap-name" type="text" value="blk.0.ffn_down.weight" placeholder="Weight tensor name (e.g. blk.0.ffn_down.weight, output.weight)…">
+              <button class="action secondary xray-clear-btn" id="xray-heatmap-load" disabled>Inspect 64×64</button>
+            </div>
+            <canvas id="xray-heatmap-canvas" class="xray-canvas xray-heatmap-canvas"></canvas>
+          </div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Contrast Probe <span class="muted small">(Set A vs Set B per-layer divergence · Full mode)</span></h3>
+            <div class="xray-card-controls">
+              <button class="action secondary xray-clear-btn" data-contrast-preset="style">Formal vs Casual</button>
+              <button class="action secondary xray-clear-btn" data-contrast-preset="length">Concise vs Verbose</button>
+              <button class="action secondary xray-clear-btn" data-contrast-preset="refusal">Safe vs Refusal</button>
+              <span id="xray-contrast-status" class="muted small"></span>
+            </div>
+          </div>
+          <div class="xray-contrast-grid">
+            <input id="xray-contrast-a" type="text" value="Explain gravity in formal academic language." placeholder="Prompt A (baseline)…">
+            <input id="xray-contrast-b" type="text" value="yo explain gravity like we are hanging out at a cafe" placeholder="Prompt B (contrast)…">
+            <button class="action" id="xray-run-contrast" disabled>Run Contrast Probe</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="panel off" id="panel-ops">
+      <div class="flow-wrap">
+        <div class="flow-title"><h2>Request flow</h2><button class="action secondary" id="self-test" disabled>Run self-test</button><span id="flow-source">No measured request</span></div>
+        <div class="flow-steps" id="flow-steps"></div>
+        <div id="prefill-progress" class="prefill-progress" hidden><span></span><b>Prefill progress unavailable</b></div>
+        <section id="self-test-panel" class="self-test-panel" hidden>
+          <h3>Self-test results</h3>
+          <p id="self-test-engine-timings" class="muted small"></p>
+          <table><thead><tr><th>Check</th><th>Result</th><th>Evidence</th></tr></thead><tbody id="self-test-results"></tbody></table>
+          <p id="self-test-file" class="muted small"></p>
+        </section>
+        <p class="muted small">Attach mode reports request progress and completed engine timings when available. Internal phases and harness steps are unavailable without engine telemetry.</p>
+        <p class="muted small">Outer loop: <b>no harness connected</b></p>
+        <div id="live-telemetry" class="live-telemetry"><span class="muted telemetry-placeholder">Live telemetry unavailable until an API key is accepted.</span></div>
+      </div>
+      <div class="log" id="log"></div>
+    </section>
+  </main>
+  <footer class="legend"><span>Static model metadata</span><span>System-wide resource readings</span><span id="build-stamp">Build time unavailable</span><span>Unavailable values shown as —</span></footer>
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

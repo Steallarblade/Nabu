@@ -1,0 +1,27 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+out/
+build/
+build-xray/
+
+# Secrets & local runtime state (NEVER commit)
+*.key
+engine-secrets.json
+key-file-consents.json
+xray-settings.json
+
+# Models & compiled binaries
+*.gguf
+*.bin
+*.exe
+*.dll
+*.lib
+*.pdb
+*.exp
+
+# Temp & OS files
+tests/.tmp-*
+*.log
+.DS_Store
+Thumbs.db

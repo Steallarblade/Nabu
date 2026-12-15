@@ -1,0 +1,18 @@
+{
+  "description": "Partial regression fixture reconstructed from the timeline values in the request; the original attachment file was not available in the workspace.",
+  "finalResponse": {
+    "tokens": [],
+    "timings": {
+      "predicted_n": 3,
+      "predicted_ms": 52.55
+    }
+  },
+  "tokensPredictedTotalDelta": 3,
+  "busySlot": {
+    "is_processing": true,
+    "n_prompt_tokens_processed": 800,
+    "next_token": [
+      { "n_decoded": null }
+    ]
+  }
+}
