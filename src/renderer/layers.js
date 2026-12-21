@@ -28,7 +28,7 @@ export function groupLayerSets(layers = []) {
   }));
 }
 
-export function renderInventory(root, inventory) {
+export function renderInventory(root, inventory, { onSelectTensor } = {}) {
   root.replaceChildren();
   if (!inventory) {
     root.append(element('h2', 'empty-title', 'Load a GGUF model to inspect its layers'));
@@ -82,6 +82,11 @@ export function renderInventory(root, inventory) {
         row.append(element('code', '', tensor.name));
         row.append(element('span', 'shape', `[${tensor.shape.join(' × ')}]`));
         row.append(element('span', 'dtype', tensor.type));
+        if (typeof onSelectTensor === 'function') {
+          row.classList.add('clickable');
+          row.title = 'Click to inspect 64×64 weight heatmap in Live X-Ray';
+          row.addEventListener('click', () => onSelectTensor(tensor.name));
+        }
         table.append(row);
       }
       details.append(table);

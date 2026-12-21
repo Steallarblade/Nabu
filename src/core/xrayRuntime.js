@@ -258,7 +258,11 @@ export class XraySession {
     const matmulEnabled = isFull && config.matmulEnabled === true;
     const attnResidualEnabled = isFull && config.attnResidualEnabled === true;
     const lensEnabled = isFull && config.lensEnabled !== false;
-    return { modelPath, serverPath, contextSize, gpuLayers, tokenIdsEnabled: config.tokenIdsEnabled === true, captureMode, matmulEnabled, attnResidualEnabled, lensEnabled };
+    const fitMode = config.fitMode === 'manual' ? 'manual' : 'auto';
+    const cpuMoeLayersRaw = config.cpuMoeLayers == null || config.cpuMoeLayers === '' ? 0 : Number(config.cpuMoeLayers);
+    if (!Number.isInteger(cpuMoeLayersRaw) || cpuMoeLayersRaw < 0 || cpuMoeLayersRaw > 4096) throw new Error('CPU MoE layers must be an integer from 0 to 4096.');
+    const cpuMoeAll = config.cpuMoeAll === true;
+    return { modelPath, serverPath, contextSize, gpuLayers, fitMode, cpuMoeLayers: cpuMoeLayersRaw, cpuMoeAll, tokenIdsEnabled: config.tokenIdsEnabled === true, captureMode, matmulEnabled, attnResidualEnabled, lensEnabled };
   }
 
   async start(config) {
@@ -288,7 +292,19 @@ export class XraySession {
       this.keyFile = path.join(this.userDataPath, 'xray-session-' + this.randomUUID() + '.key');
       await fs.writeFile(this.keyFile, this.key + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
 
-      const args = ['--host', '127.0.0.1', '--port', String(port), '-m', clean.modelPath, '-c', String(clean.contextSize), '-ngl', String(clean.gpuLayers), '--jinja', '--api-key-file', this.keyFile];
+      const args = [
+        '--host', '127.0.0.1',
+        '--port', String(port),
+        '-m', clean.modelPath,
+        '-c', String(clean.contextSize),
+        '-ngl', String(clean.gpuLayers),
+        '--fit', clean.fitMode === 'manual' ? 'off' : 'on',
+      ];
+      if (clean.fitMode === 'manual') {
+        if (clean.cpuMoeAll) args.push('-ot', '.ffn_.*_exps.=CPU');
+        else if (clean.cpuMoeLayers > 0) args.push('--n-cpu-moe', String(clean.cpuMoeLayers));
+      }
+      args.push('--jinja', '--api-key-file', this.keyFile);
       const env = {
         ...process.env,
         XRAY_EVENTS: '1',

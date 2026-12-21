@@ -5,14 +5,14 @@ This folder contains the C++ telemetry collector (`xray.h`, `xray.cpp`), the SSE
 ## Pinned upstream commit
 
 - Repository: `https://github.com/ggml-org/llama.cpp`
-- Pinned commit: `3b4d6ab3f79651935fba1dd93732f29022a7f5f5`
+- Pinned commit: `08c00f2becc85024ef5cb4d705e402bf9a65b0a0`
 
 ## Rebuild instructions (Windows + CUDA)
 
 1. Clone `llama.cpp` at the pinned commit as a sibling folder next to this repository:
    ```powershell
    git clone https://github.com/ggml-org/llama.cpp.git ..\llama.cpp
-   git -C ..\llama.cpp checkout 3b4d6ab3f79651935fba1dd93732f29022a7f5f5
+   git -C ..\llama.cpp checkout 08c00f2becc85024ef5cb4d705e402bf9a65b0a0
    git -C ..\llama.cpp apply ..\visualizer\xray\xray.patch
    ```
 2. Place `xray.h` and `xray.cpp` in a sibling `..\xray\` folder (matching `${CMAKE_SOURCE_DIR}/../xray` in the patch).

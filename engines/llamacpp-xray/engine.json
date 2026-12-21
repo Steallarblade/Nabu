@@ -2,7 +2,7 @@
   "id": "llamacpp-xray",
   "name": "llama.cpp (X-Ray Patched)",
   "mode": "xray",
-  "pinnedCommit": "3b4d6ab3f79651935fba1dd93732f29022a7f5f5",
+  "pinnedCommit": "08c00f2becc85024ef5cb4d705e402bf9a65b0a0",
   "patchPath": "xray/xray.patch",
   "capabilities": {
     "layers": true,

@@ -204,6 +204,9 @@ class Hub extends EventEmitter {
       adapter.apiKey = null;
       adapter.authRequired = true;
       this.stopPoller();
+    } else if (!adapter.apiKey && !adapter.authRequired && adapter.kind === 'strata' && typeof adapter.pollTelemetry === 'function') {
+      await this.pollLlamaTelemetry();
+      this.scheduleTelemetryPoll(this.lastTelemetryBusy ? 250 : 1000);
     }
     return { ok: true, engine: info.id, authRequired: !!adapter.authRequired && !adapter.apiKey };
   }
@@ -397,7 +400,7 @@ class Hub extends EventEmitter {
         const durationMs = performance.now() - started;
         const cost = this.timerCosts.telemetry || (this.timerCosts.telemetry = { calls: 0, totalMs: 0, maxMs: 0, lastMs: 0 });
         cost.calls++; cost.totalMs += durationMs; cost.maxMs = Math.max(cost.maxMs, durationMs); cost.lastMs = durationMs;
-        if (this.active && (!this.active.adapter.authRequired || this.active.adapter.apiKey) && (this.selfTestRun || this.active.adapter.apiKey)) this.scheduleTelemetryPoll(this.selfTestRun || this.lastTelemetryBusy ? 250 : 1000);
+        if (this.active && (!this.active.adapter.authRequired || this.active.adapter.apiKey) && (this.selfTestRun || this.active.adapter.apiKey || this.active.adapter.kind === 'strata')) this.scheduleTelemetryPoll(this.selfTestRun || this.lastTelemetryBusy ? 250 : 1000);
       }
     }, delayMs);
   }
@@ -429,22 +432,27 @@ class Hub extends EventEmitter {
     if (this.selfTestRun) this.recordSelfTestPoll(slots.ok ? slots.slots || [] : [], now, { status: slots.status ?? null, error: slots.error || null });
     const slotSummary = slots.ok ? this.updateSlots(slots.slots || [], now, totals?.generatedTokens, totals, previousCounters) : [];
     this.lastSlotSummary = slotSummary;
+    const strata = totals?.strata || null;
+    const strataBusy = strata?.state === 'reading' || strata?.state === 'generating';
     const hasMovementCounters = !!totals && ['promptTokens', 'generatedTokens'].some((key) => totals[key] != null);
     const data = {
       at: now, slots: slotSummary, metricsTotals: totals, metricsDeltas: movement,
-      speedSource: slotSummary.some((slot) => slot.processing) ? 'live, from polling' : this.flow?.completed ? 'final' : null,
+      strata,
+      speedSource: (slotSummary.some((slot) => slot.processing) || strataBusy) ? 'live, from polling' : (this.flow?.completed || strata?.lastDecodeTps != null) ? 'final' : null,
       promptTps: slotSummary.some((slot) => slot.processing)
-        ? (slotSummary.find((slot) => slot.processing && slot.phase === 'prefill') || slotSummary.find((slot) => slot.processing))?.prefillTps ?? null
-        : this.flow?.completed?.prefillTps ?? null,
+        ? ((slotSummary.find((slot) => slot.processing && slot.phase === 'prefill') || slotSummary.find((slot) => slot.processing))?.prefillTps ?? strata?.prefillTps ?? null)
+        : (strata?.prefillTps ?? this.flow?.completed?.prefillTps ?? null),
       decodeTps: slotSummary.some((slot) => slot.processing)
-        ? (slotSummary.find((slot) => slot.processing && slot.phase === 'decode') || slotSummary.find((slot) => slot.processing))?.decodeTps ?? null
-        : this.flow?.completed?.decodeTps ?? null,
+        ? ((slotSummary.find((slot) => slot.processing && slot.phase === 'decode') || slotSummary.find((slot) => slot.processing))?.decodeTps ?? strata?.decodeTps ?? null)
+        : (strata?.decodeTps ?? strata?.lastDecodeTps ?? this.flow?.completed?.decodeTps ?? null),
       cacheReuseTokens: totals?.cachedPromptTokens != null ? movement?.cachedPromptTokens : null,
-      cacheReason: totals?.cachedPromptTokens == null ? 'This llama-server /metrics response does not expose a cached-prompt counter.' : null,
-      idle: hasMovementCounters && !!movement && !movement.promptTokens && !movement.generatedTokens,
+      cacheReason: totals?.cachedPromptTokens == null
+        ? (strata ? 'Strata /metrics did not report a prefix-cache reuse counter.' : 'This llama-server /metrics response does not expose a cached-prompt counter.')
+        : null,
+      idle: strata ? !strataBusy : (hasMovementCounters && !!movement && !movement.promptTokens && !movement.generatedTokens),
       metricsError: metrics.error || null, slotsError: slots.error || null,
     };
-    this.lastTelemetryBusy = slotSummary.some((slot) => slot.processing);
+    this.lastTelemetryBusy = slotSummary.some((slot) => slot.processing) || strataBusy;
     this.emit('telemetry', data);
     if (movement && this.observationMode === 'light') {
       const moved = !!movement.promptTokens || !!movement.generatedTokens;

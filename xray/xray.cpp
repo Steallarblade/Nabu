@@ -191,7 +191,7 @@ void publish_capabilities_if_ready() {
     if (state.caps_probed.load(std::memory_order_acquire)) {
         return;
     }
-    if (!state.probe_work.has_l_out) {
+    if (!state.probe_work.has_l_out && !state.probe_work.has_ffn_out) {
         return;
     }
     state.probe_work.probed = true;
@@ -230,6 +230,14 @@ void probe_tensor_capabilities(const struct ggml_tensor * tensor) {
         state.probe_work.has_attn_residual = true;
     } else if (parse_layer_suffix(name, "ffn_out-", layer_idx)) {
         state.probe_work.has_ffn_out = true;
+        if (!state.probe_work.has_l_out) {
+            if (layer_idx + 1 > state.probe_work.n_layers) {
+                state.probe_work.n_layers = layer_idx + 1;
+            }
+            if (tensor->ne[0] > 0) {
+                state.probe_work.hidden_size = static_cast<int32_t>(tensor->ne[0]);
+            }
+        }
     } else if (std::strcmp(name, "result_norm") == 0) {
         state.probe_work.has_result_norm = true;
         for (int i = 0; i < 2; ++i) {
@@ -562,14 +570,16 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
         }
 
         // MoE routing nodes (tiny top-k ids & weights; zero cost on dense models).
+        // Note: ffn_moe_topk is [k, 1] I32; ffn_moe_weights is [1, k, 1] or [k, 1, 1] F32.
         if (state.probe_work.has_moe_route) {
             int32_t moe_layer = -1;
-            if (tensor->type == GGML_TYPE_I32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
-                tensor->ne[1] == 1 && tensor->ne[2] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_topk-", moe_layer)) {
+            const int64_t nelem = ggml_nelements(tensor);
+            if (tensor->type == GGML_TYPE_I32 && nelem > 0 && nelem <= XRAY_ROUTE_MAX_K &&
+                tensor->ne[2] == 1 && tensor->ne[3] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_topk-", moe_layer)) {
                 return true;
             }
-            if (tensor->type == GGML_TYPE_F32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
-                tensor->ne[1] == 1 && tensor->ne[2] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_weights-", moe_layer)) {
+            if (tensor->type == GGML_TYPE_F32 && nelem > 0 && nelem <= XRAY_ROUTE_MAX_K &&
+                tensor->ne[2] == 1 && tensor->ne[3] == 1 && parse_layer_suffix(tensor->name, "ffn_moe_weights-", moe_layer)) {
                 return true;
             }
         }
@@ -580,6 +590,10 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
 
         int32_t layer_idx = -1;
         if (parse_layer_suffix(tensor->name, "l_out-", layer_idx)) {
+            return true;
+        }
+        // Fallback for architectures without l_out-N (e.g., Qwen4 Hyper-Connections which emit ffn_out-N).
+        if (!state.probe_work.has_l_out && parse_layer_suffix(tensor->name, "ffn_out-", layer_idx)) {
             return true;
         }
         if (state.attn_residual_enabled.load(std::memory_order_acquire) &&
@@ -599,18 +613,19 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
     // Handle MoE router top-k expert IDs & weights (only ~32 bytes copied).
     if (state.probe_work.has_moe_route) {
         int32_t moe_layer = -1;
-        if (tensor->type == GGML_TYPE_I32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+        const int64_t nelem = ggml_nelements(tensor);
+        if (tensor->type == GGML_TYPE_I32 && nelem > 0 && nelem <= XRAY_ROUTE_MAX_K &&
             parse_layer_suffix(tensor->name, "ffn_moe_topk-", moe_layer)) {
-            const int32_t k = static_cast<int32_t>(tensor->ne[0]);
+            const int32_t k = static_cast<int32_t>(nelem);
             ggml_backend_tensor_get(tensor, state.pending_route_experts, 0, static_cast<size_t>(k) * sizeof(int32_t));
             state.pending_route_layer = moe_layer;
             state.pending_route_count = k;
             return true;
         }
-        if (tensor->type == GGML_TYPE_F32 && tensor->ne[0] > 0 && tensor->ne[0] <= XRAY_ROUTE_MAX_K &&
+        if (tensor->type == GGML_TYPE_F32 && nelem > 0 && nelem <= XRAY_ROUTE_MAX_K &&
             parse_layer_suffix(tensor->name, "ffn_moe_weights-", moe_layer)) {
             if (state.pending_route_layer == moe_layer && state.pending_route_count > 0) {
-                const int32_t k = std::min(state.pending_route_count, static_cast<int32_t>(tensor->ne[0]));
+                const int32_t k = std::min(state.pending_route_count, static_cast<int32_t>(nelem));
                 float w[XRAY_ROUTE_MAX_K]{};
                 ggml_backend_tensor_get(tensor, w, 0, static_cast<size_t>(k) * sizeof(float));
                 auto rev = make_event(xray_event_type::route, state.step.run_id, state.step.slot_id);
@@ -637,6 +652,9 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
     const char * kind = nullptr;
     bool is_l_out = false;
     if (parse_layer_suffix(tensor->name, "l_out-", layer_idx)) {
+        kind = "l_out";
+        is_l_out = true;
+    } else if (!state.probe_work.has_l_out && parse_layer_suffix(tensor->name, "ffn_out-", layer_idx)) {
         kind = "l_out";
         is_l_out = true;
     } else if (state.attn_residual_enabled.load(std::memory_order_acquire) &&

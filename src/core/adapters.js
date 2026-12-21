@@ -4,6 +4,7 @@
 import { normalize } from './util.js';
 import { processMemory } from './usage.js';
 import { logOutbound } from './actions.js';
+import { parseStrataMetricsJson, parseStrataPrometheus } from '../../engines/strata/adapter.js';
 
 const FETCH_TIMEOUT = 8000;
 
@@ -314,16 +315,75 @@ class OpenAIAdapter extends BaseAdapter {
 }
 
 // ---- Strata -------------------------------------------------------------------
-// Strata answers on an OpenAI-compatible surface when its API is reachable; the
-// process scan in detect.js is what finds it when it is not. Documented as the
-// "per-token callback" engine, so we also try its event endpoint in advanced mode.
+// Strata answers on an OpenAI-compatible surface plus GET /metrics (JSON by default,
+// Prometheus text on Accept: text/plain) with speculative decoding and 3-tier MoE
+// expert cache telemetry. Zero patches to Strata required.
 class StrataAdapter extends OpenAIAdapter {
   constructor(info) {
     super(info);
     this.id = 'strata'; this.kind = 'strata'; this.label = 'Strata';
-    this.capabilities = { counters: false, requestUsage: true, timings: false, logprobs: true, vram: false, params: false };
+    this.capabilities = { counters: true, requestUsage: true, timings: true, logprobs: true, vram: true, params: false, specDecode: true, expertCache: true };
   }
-  async counters() { return null; }
+  async metrics() {
+    const url = `${this.baseUrl}/metrics`;
+    logOutbound(this.onTrigger, url, 'strata.metrics');
+    const started = Date.now();
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), FETCH_TIMEOUT);
+    try {
+      const res = await fetch(url, {
+        headers: { accept: 'application/json, text/plain', ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}) },
+        signal: ac.signal,
+      });
+      const latencyMs = Date.now() - started;
+      if (!res.ok) return { ok: false, status: res.status, latencyMs, error: res.status === 401 ? 'API key required' : `HTTP ${res.status}`, metrics: null };
+      const text = await res.text();
+      let parsed = null;
+      const trimmed = text.trim();
+      if (trimmed.startsWith('{')) {
+        try { parsed = parseStrataMetricsJson(JSON.parse(trimmed)); } catch { parsed = null; }
+      }
+      if (!parsed) parsed = parseStrataPrometheus(text);
+      if (!parsed) return { ok: false, status: res.status, latencyMs, error: 'Unrecognized Strata /metrics payload', metrics: null };
+      return {
+        ok: true,
+        status: res.status,
+        latencyMs,
+        error: null,
+        metrics: {
+          promptTokens: parsed.promptTokensTotal ?? null,
+          generatedTokens: parsed.outputTokensTotal ?? null,
+          promptSeconds: parsed.promptSeconds ?? null,
+          decodeSeconds: parsed.decodeSeconds ?? null,
+          cachedPromptTokens: parsed.promptCacheReused ?? null,
+          strata: parsed,
+        },
+      };
+    } catch (err) {
+      return { ok: false, status: null, latencyMs: Date.now() - started, error: err.name === 'AbortError' ? 'timeout' : String(err.code || err.message), metrics: null };
+    } finally { clearTimeout(t); }
+  }
+  async counters() {
+    const r = await this.metrics();
+    return r.ok ? r.metrics : null;
+  }
+  async pollTelemetry() {
+    const metrics = await this.metrics();
+    const strata = metrics.metrics?.strata || null;
+    const rawSlots = Array.isArray(strata?.slots) ? strata.slots : [];
+    const slots = rawSlots.map((s) => ({
+      id: s.id,
+      is_processing: !!s.processing,
+      n_ctx: strata?.maxContext ?? null,
+      n_decoded: s.generatedTokens ?? 0,
+      n_past: s.promptProcessed ?? 0,
+      next_token: [{ n_remain: s.processing ? 1 : 0, n_decoded: s.generatedTokens ?? 0, has_next_token: s.state === 'generating' }],
+    }));
+    return {
+      slots: { ok: metrics.ok, status: metrics.status, latencyMs: metrics.latencyMs, error: metrics.error, slots },
+      metrics,
+    };
+  }
   async ping() { const r = await httpJson(`${this.baseUrl}/v1/models`, null, FETCH_TIMEOUT, this.apiKey, this.onTrigger, 'strata.ping'); return { ok: r.ok, models: Array.isArray(r.data?.data) ? r.data.data.length : 0, status: r.status, error: r.error, via: this.via }; }
 }
 

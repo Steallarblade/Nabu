@@ -4,7 +4,26 @@ All notable changes to **LLM Inference Visualizer (X-Ray)** are documented here.
 
 ## [Unreleased] — Stage B Complete & Stage C Foundations
 
-### Stage C (Foundations) & M7 — Modular `engines/` Adapters, MoE Routing & Strata Metrics
+### Stage C (Strata Zero-Patch Telemetry, Offload Configurator, Injection Inspector, Info Popovers, Exact Layer Grid & Visualization Fixes) & M7
+- Added 3rd independent view **`Layer Compute Grid (Exact)`** (`src/renderer/xrayView.js`): zero-projection physical layout of any single layer (Residual/Norms → Attention Q/K/V/O or SSM → Dense FFN or `16×16` MoE physical expert grid) synced to live decode, Layer Strip hover, and Step Replay.
+- Upgraded `finalizeLandmarks()` to fit orthogonal PCA on **topic centroids** (when ≥3 topics exist) so `PC1/PC2` aim directly at topic separation without layer-drift squishing, and added crisp dark pill backgrounds behind topic labels in 3D & Stacked 2.5D.
+- Added contextual **`ⓘ` Info Popovers** (`src/renderer/infoHelp.js`) on all 10 major UI panels explaining what each panel displays and what that mechanism does inside the LLM (closes on click-outside or `Esc`).
+- Added **2-Layer Prompt Injection & Malicious Content Inspector** (`src/core/injectionScan.js`):
+  - *Layer 1 (Light Passive Scan — Attach + X-Ray):* In-memory surface hygiene check for invisible Unicode smuggling (`U+E0000` tag block, BiDi overrides, zero-width), chat-template role-tag spoofing, Markdown exfil URLs, Base64/hex blobs, and override phrases, plus a one-click **Test Layer 1** built-in 4-case self-test.
+  - *Layer 2 (Deep X-Ray Activation Probe — Full mode):* Calibrates a 3-vs-3 diverse benign-vs-override direction vector at the peak separation layer (reducing single-topic noise), scores live `vec_sample` cosine lean on a real-time meter, and includes an ephemeral **Clean vs. Injected Sandbox** with `Δ` separation verdict.
+- Added **MoE Expert Specialization Map**: during `Probe Landmarks` on MoE models, maps which `(Layer, Expert)` pairs fire per topic and highlights active domain specialists on the MoE grid and summary during live chat.
+- Added **Click-to-Heatmap**: clicking any tensor row in **Model layers** or **Matrices Firing** auto-fills and loads its 64×64 Weight Heatmap in Live X-Ray.
+- Cleaned up the Attach-mode `Observation mode` dropdown (removed the disabled `Full · X-Ray host required` entry).
+- Added **Memory placement** controls (`Auto-fit` `--fit on` default to prevent WDDM VRAM freezes on 35B+ models, plus `Manual` `--fit off` with `--n-cpu-moe` and `-ot .ffn_.*_exps.=CPU`) and a live **Est. VRAM / RAM split bar** computed from exact GGUF tensor byte offsets (`src/core/gguf.js`) vs. free GPU VRAM.
+- Fixed **Logit Lens** sub-1% formatting (`0.42%`, `0.03%`, `<0.01%` instead of rounding `< 0.5%` to `0%`).
+- Fixed **3D Trajectory & Stacked Layers (2.5D)** landmark clumping via unit-normalized direction PCA, robust 95th-percentile scaling, **independent per-view landmark probes**, and vertical middle-layer topic beacons (`38%..78%` depth) in Stacked 2.5D.
+- Updated **MoE Expert Routing** summary to report per-layer `L<layer>·E<id>` pairs (reflecting that each layer has its own independent expert weights).
+- Wired **zero-patch Strata live telemetry** (`StrataAdapter.pollTelemetry()` in `src/core/adapters.js` + `src/core/hub.js`) to poll Strata's `GET /metrics` (JSON with Prometheus fallback) and display live **Speculative decode** (MTP/lookup offered, accepted, acceptance %), **3-tier MoE expert cache** (VRAM hit rate, hits/lookups, slots, MiB), **Expert offload traffic** (`ram_blobs`, `file_blobs`, `file_mb`, `pcie_share`, `experts_streamed`), and **Strata NVML telemetry** in Attach Mode.
+- Added `spec_round` SSE event sanitization (`src/core/xrayEvents.js`) and a dynamic `Draft / Verify` pill + live acceptance summary in the Live X-Ray Inner Loop bar (`src/renderer/xrayView.js`, `src/renderer/index.html`).
+- Updated patched `llama.cpp` baseline to `08c00f2be` (1,116 upstream commits, adding newer model architectures including Qwen4 & Inkling 2) and passed `--fit off` so user-selected GPU layers (`-ngl`) are honored directly without silent RAM spill.
+- Added opt-in **Update llama.cpp** and **Rebuild local** flows (`engines/llamacpp-xray/updater.js`) with automatic `.bak` binary backup, clean rollback on patch conflict, and live build output streaming.
+- Added automatic `ffn_out-N` fallback in `xray.cpp` for Hyper-Connections architectures without `l_out-N` (e.g., Qwen4-Exp) and generalized `ffn_moe_weights-N` shape handling (`[1, k, 1]` / `[k, 1, 1]`).
+- Improved X-Ray sidebar readability: single-line capture option checkboxes and a larger **Server Diagnostics & Build Output** panel that auto-expands when the server exits with an error.
 - Added modular `engines/` adapter folder (`registry.js`, `llamacpp-xray/`, `strata/`, `openai-generic/`, `engines/README.md`) so custom `llama.cpp` forks and other engines (Strata, vLLM, LM Studio, Ollama, Maya, Basalt) plug cleanly into one capability contract.
 - Implemented **M7 MoE Routing** (`route` event) in `xray.cpp` & `server-context.cpp` by dynamically tapping `ffn_moe_topk-N` and `ffn_moe_weights-N` (zero cost on dense models) and reporting `n_experts` / `n_experts_used` in `run_start`.
 - Added **MoE Expert Routing** panel (`Layers × Experts` router-weight grid + top active expert hit counts, showing honest dense-model status when no MoE nodes exist).

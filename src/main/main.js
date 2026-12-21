@@ -3,9 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hub } from '../core/hub.js';
+import { readGguf } from '../core/gguf.js';
 import { DEFAULT_XRAY_SERVER_EXE, XraySession, findMatchingXrayServers, readGpuPreflight, terminateProcessTree } from '../core/xrayRuntime.js';
 import { consentMatches, maskPathSuffix, readKeyFile, stableEngineIdentity } from '../core/keyFile.js';
 import { getEngine, listEngines } from '../../engines/registry.js';
+import { checkLlamaCppUpdate, rebuildLocalLlamaCpp, updateAndRebuildLlamaCpp } from '../../engines/llamacpp-xray/updater.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SAFE_MODE = process.argv.includes('--safe-mode');
@@ -20,7 +22,7 @@ let xraySettings = { serverPath: DEFAULT_XRAY_SERVER_EXE };
 let lastXrayStatus = { state: 'stopped', message: 'X-Ray is stopped.', logs: [] };
 let lastXrayVram = { available: false, reason: 'VRAM preflight has not run yet.' };
 let quitAfterXrayStop = false;
-const CHANNELS = ['detected', 'status', 'stats', 'token', 'connected', 'model', 'run', 'run-end', 'params', 'advanced', 'gguf', 'flow', 'diagnostics', 'diagnostic-endpoint', 'diagnostic-endpoints', 'engine-settings', 'model-info', 'telemetry', 'request-flow', 'trigger', 'collectors', 'xray-status', 'xray-event', 'xray-vram', 'xray-prompt-stream'];
+const CHANNELS = ['detected', 'status', 'stats', 'token', 'connected', 'model', 'run', 'run-end', 'params', 'advanced', 'gguf', 'flow', 'diagnostics', 'diagnostic-endpoint', 'diagnostic-endpoints', 'engine-settings', 'model-info', 'telemetry', 'request-flow', 'trigger', 'collectors', 'xray-status', 'xray-event', 'xray-vram', 'xray-prompt-stream', 'xray-update-log'];
 
 function send(channel, payload) {
   for (const window of windows) {
@@ -254,7 +256,20 @@ app.whenReady().then(async () => {
       case 'xray-pick-model': {
         const chosen = await dialog.showOpenDialog(window, { title: 'Choose a GGUF model for X-Ray', properties: ['openFile'], filters: [{ name: 'GGUF model', extensions: ['gguf'] }] });
         if (chosen.canceled || !chosen.filePaths[0]) return { ok: false, canceled: true };
-        return { ok: true, path: chosen.filePaths[0] };
+        let gguf = null;
+        try {
+          const inv = await readGguf(chosen.filePaths[0]);
+          gguf = {
+            name: inv.name,
+            architecture: inv.architecture,
+            layerCount: inv.layerCount,
+            expertCount: inv.expertCount,
+            expertsPerToken: inv.expertsPerToken,
+            sizeBytes: inv.sizeBytes,
+            memoryBreakdown: inv.memoryBreakdown,
+          };
+        } catch { gguf = null; }
+        return { ok: true, path: chosen.filePaths[0], gguf };
       }
       case 'xray-pick-server': {
         const chosen = await dialog.showOpenDialog(window, { title: 'Choose llama-server executable', properties: ['openFile'], defaultPath: xraySettings.serverPath, filters: [{ name: 'Windows executable', extensions: ['exe'] }] });
@@ -281,6 +296,49 @@ app.whenReady().then(async () => {
         const adapter = getEngine(arg.id || 'llamacpp-xray');
         if (!adapter?.checkBuildStatus) return { ok: true, built: null, canRebuild: false, reason: 'No X-Ray build recipe for this engine.' };
         return { ok: true, ...(await adapter.checkBuildStatus(arg.binaryPath || xraySettings.serverPath)) };
+      }
+      case 'xray-check-update': return await checkLlamaCppUpdate();
+      case 'xray-update-rebuild': {
+        if (xraySession?.child && !xraySession.childExited) {
+          return { ok: false, error: 'Stop the running X-Ray server before updating and rebuilding llama.cpp.' };
+        }
+        const check = await checkLlamaCppUpdate();
+        if (!check.ok) return check;
+        const confirm = await dialog.showMessageBox(window, {
+          type: 'question',
+          buttons: ['Update & Rebuild with CUDA', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          title: 'Update & Rebuild llama.cpp',
+          message: check.upToDate
+            ? `llama.cpp is already at latest master (${check.currentCommit.slice(0, 9)}). Rebuild anyway?`
+            : `Update llama.cpp by ${check.behind} commit(s) (${check.currentCommit.slice(0, 9)} → ${check.latestCommit.slice(0, 9)}) and rebuild with CUDA?`,
+          detail: 'Your current working llama-server.exe will be backed up to llama-server.exe.bak before updating. If xray.patch conflicts, the repo is automatically rolled back.',
+        });
+        if (confirm.response !== 0) return { ok: false, canceled: true };
+        return await updateAndRebuildLlamaCpp({
+          binaryPath: xraySettings.serverPath,
+          onLog: (line) => send('xray-update-log', { line }),
+        });
+      }
+      case 'xray-rebuild-local': {
+        if (xraySession?.child && !xraySession.childExited) {
+          return { ok: false, error: 'Stop the running X-Ray server before rebuilding llama.cpp.' };
+        }
+        const confirm = await dialog.showMessageBox(window, {
+          type: 'question',
+          buttons: ['Rebuild Local Checkout', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          title: 'Rebuild Local llama.cpp',
+          message: 'Rebuild the local llama.cpp folder with CUDA (without fetching from GitHub)?',
+          detail: 'Use this when you drop in your own llama.cpp fork or local edits. Existing llama-server.exe is backed up to .bak.',
+        });
+        if (confirm.response !== 0) return { ok: false, canceled: true };
+        return await rebuildLocalLlamaCpp({
+          binaryPath: xraySettings.serverPath,
+          onLog: (line) => send('xray-update-log', { line }),
+        });
       }
       case 'export-diagnostics': {
         const active = hub.active?.info;

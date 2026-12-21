@@ -1,5 +1,7 @@
 import { num } from '../core/util.js';
 import { makeCustomTopic, TOPIC_ANCHORS } from '../core/pca.js';
+import { INJECTION_CALIBRATION, runLayer1SelfTest, scanPromptSurface } from '../core/injectionScan.js';
+import { PANEL_INFO } from './infoHelp.js';
 import { renderInventory } from './layers.js';
 import { BUILD_TIMESTAMP } from './build-info.js';
 import { createXrayView } from './xrayView.js';
@@ -31,7 +33,7 @@ let currentSettings = {};
 let uiFlushQueued = false;
 let lastUiFlush = 0;
 const rendererPerformance = { longTaskCount: 0, totalMs: 0, maxMs: 0 };
-const xrayUi = { modelPath: '', phase: null, captureMode: null, promptTokens: null, cachedTokens: null, promptProcessed: null, prefillProcessed: null, prefillTotal: null, generated: null, finalCount: null, tps: null, dropped: null, previousTokenTime: null, previousCount: null, firstTokenTime: null, tokenIdsEnabled: null, active: false };
+const xrayUi = { modelPath: '', gguf: null, freeVramMiB: null, totalVramMiB: null, phase: null, captureMode: null, promptTokens: null, cachedTokens: null, promptProcessed: null, prefillProcessed: null, prefillTotal: null, generated: null, finalCount: null, tps: null, dropped: null, previousTokenTime: null, previousCount: null, firstTokenTime: null, tokenIdsEnabled: null, active: false };
 const xrayView = createXrayView({
   badge: $('xray-live-badge'),
   shape: $('xray-live-shape'),
@@ -44,6 +46,8 @@ const xrayView = createXrayView({
   vecCanvas: $('xray-vec-canvas'),
   vecModeSelect: $('xray-vec-mode'),
   stackSliceSelect: $('xray-stack-slice'),
+  landmarkStatus: $('xray-landmark-status'),
+  clearLandmarksBtn: $('xray-clear-landmarks'),
   matmulCanvas: $('xray-matmul-canvas'),
   matmulList: $('xray-matmul-list'),
   matmulCount: $('xray-matmul-count'),
@@ -63,7 +67,39 @@ const xrayView = createXrayView({
   replaySlider: $('xray-replay-slider'),
   replaySpeed: $('xray-replay-speed'),
   replayLabel: $('xray-replay-label'),
+  injectMeterFill: $('xray-inject-meter-fill'),
+  injectScore: $('xray-inject-score'),
+  onInspectTensor: (tensorName) => void inspectTensorHeatmap(tensorName),
 });
+
+function renderLayer1Scan(targetEl, text) {
+  if (!targetEl) return;
+  const res = scanPromptSurface(text);
+  targetEl.className = `inject-scan-bar level-${res.level}`;
+  if (!res.findings.length) {
+    targetEl.textContent = 'Layer 1 passive scan: clean (heuristic · in-memory)';
+    targetEl.title = res.note;
+    return;
+  }
+  const summary = res.findings.map((f) => `${f.label} (${f.detail})`).join(' · ');
+  targetEl.textContent = `Layer 1 passive scan [${res.level.toUpperCase()} · ${res.score}/100]: ${summary}`;
+  targetEl.title = res.note;
+}
+
+async function inspectTensorHeatmap(tensorName) {
+  if (!tensorName) return;
+  const nameInput = $('xray-heatmap-name');
+  if (nameInput) nameInput.value = tensorName;
+  setTab('xray');
+  if ($('xray-heatmap-load')?.disabled) {
+    $('xray-heatmap-meta').textContent = `Start X-Ray server to inspect ${tensorName}.`;
+    return;
+  }
+  $('xray-heatmap-meta').textContent = `Loading ${tensorName}…`;
+  const res = await iv.invoke('xray-weight-heatmap', { name: tensorName, size: 64 });
+  if (!res?.ok) $('xray-heatmap-meta').textContent = res?.error || 'Heatmap unavailable.';
+  else xrayView.renderHeatmap(res.data);
+}
 let customTopicCounter = 0;
 
 if (window.PerformanceObserver) {
@@ -113,19 +149,114 @@ function xrayValue(value) {
   return value === null || value === undefined || value === '' ? 'not available' : String(value);
 }
 
+function renderXrayBudget() {
+  const box = $('xray-budget-box');
+  if (!box) return;
+  const g = xrayUi.gguf;
+  if (!g || !g.memoryBreakdown) { box.hidden = true; return; }
+  box.hidden = false;
+  const mb = g.memoryBreakdown;
+  const nLayers = g.layerCount || mb.nonExpertLayerBytes?.length || 0;
+  const fitMode = $('xray-fit-mode')?.value || 'auto';
+  const manualBox = $('xray-manual-offload');
+  if (manualBox) manualBox.hidden = fitMode !== 'manual';
+  const nglRaw = Number($('xray-gpu-layers')?.value ?? 99);
+  const gpuLayerCount = nglRaw < 0 ? nLayers : Math.min(nLayers, Math.max(0, nglRaw));
+  const cpuMoeAll = fitMode === 'manual' && $('xray-cpu-moe-all')?.checked === true;
+  const cpuMoeLayers = fitMode === 'manual' ? Math.max(0, Math.min(nLayers, Number($('xray-cpu-moe')?.value || 0))) : 0;
+  const ctx = Math.max(128, Number($('xray-context')?.value || 4096));
+
+  // Estimate KV cache (FP16 K+V) + ~450 MiB CUDA compute buffer overhead
+  const kvBytes = (mb.nHeadKv && mb.headDim && nLayers)
+    ? 2 * nLayers * mb.nHeadKv * mb.headDim * ctx * 2
+    : Math.round(ctx * 0.12 * 1024 * 1024);
+  const overheadBytes = 450 * 1024 * 1024;
+  const freeBytes = Number.isFinite(xrayUi.freeVramMiB) ? xrayUi.freeVramMiB * 1024 * 1024 : null;
+
+  let vramAttn = (gpuLayerCount > 0 ? mb.embeddingBytes : 0);
+  let vramExp = 0;
+  let ramBytes = (gpuLayerCount > 0 ? 0 : mb.embeddingBytes);
+
+  if (fitMode === 'auto' && freeBytes != null) {
+    // Model llama.cpp --fit on behavior: keep attention/dense on GPU first, then pack experts up to (free - 1 GiB)
+    const targetVram = Math.max(0, freeBytes - 1024 * 1024 * 1024);
+    let budgetLeft = Math.max(0, targetVram - kvBytes - overheadBytes - vramAttn);
+    for (let i = 0; i < nLayers; i++) {
+      const a = mb.nonExpertLayerBytes[i] || 0;
+      const e = mb.expertLayerBytes[i] || 0;
+      if (i < gpuLayerCount && budgetLeft >= a) { vramAttn += a; budgetLeft -= a; }
+      else { ramBytes += a; }
+    }
+    for (let i = 0; i < nLayers; i++) {
+      const e = mb.expertLayerBytes[i] || 0;
+      if (i < gpuLayerCount && budgetLeft >= e) { vramExp += e; budgetLeft -= e; }
+      else { ramBytes += e; }
+    }
+  } else {
+    for (let i = 0; i < nLayers; i++) {
+      const a = mb.nonExpertLayerBytes[i] || 0;
+      const e = mb.expertLayerBytes[i] || 0;
+      const onGpu = i < gpuLayerCount;
+      if (onGpu) vramAttn += a; else ramBytes += a;
+      const expOnCpu = !onGpu || cpuMoeAll || i < cpuMoeLayers;
+      if (expOnCpu) ramBytes += e; else vramExp += e;
+    }
+  }
+
+  const vramTotal = vramAttn + vramExp + kvBytes + overheadBytes;
+  const totalSpan = Math.max(vramTotal + ramBytes, freeBytes || 0, 1);
+  const pct = (b) => `${Math.max(0, Math.min(100, (b / totalSpan) * 100)).toFixed(1)}%`;
+  $('xray-budget-vram-attn').style.width = pct(vramAttn);
+  $('xray-budget-vram-exp').style.width = pct(vramExp);
+  $('xray-budget-vram-kv').style.width = pct(kvBytes + overheadBytes);
+  $('xray-budget-ram').style.width = pct(ramBytes);
+  const limitEl = $('xray-budget-limit');
+  if (freeBytes != null) {
+    limitEl.hidden = false;
+    limitEl.style.left = pct(freeBytes);
+  } else {
+    limitEl.hidden = true;
+  }
+
+  const gib = (b) => `${(b / 1073741824).toFixed(1)} GiB`;
+  $('xray-budget-tag').textContent = `${gib(g.sizeBytes)} · ${nLayers}L${mb.hasMoeExperts ? ` · ${g.expertCount || '?'} exp` : ' dense'}`;
+  $('xray-budget-meta').textContent =
+    `Est. VRAM: ${gib(vramTotal)}${freeBytes != null ? ` / ${gib(freeBytes)} free` : ''} ` +
+    `(Attn ${gib(vramAttn)} · Exp ${gib(vramExp)} · KV+buf ${gib(kvBytes + overheadBytes)}) · RAM: ${gib(ramBytes)}`;
+
+  const warn = $('xray-budget-warn');
+  if (freeBytes != null && fitMode === 'manual' && vramTotal > freeBytes * 0.96) {
+    warn.hidden = false;
+    warn.textContent = `Manual split (~${gib(vramTotal)}) exceeds free VRAM (${gib(freeBytes)}). Windows may spill to RAM/SSD and freeze — switch to Auto-fit, lower GPU layers, or offload MoE experts to CPU.`;
+  } else if (freeBytes != null && fitMode === 'auto' && g.sizeBytes + kvBytes > freeBytes) {
+    warn.hidden = false;
+    warn.textContent = `Model + KV exceeds free VRAM; Auto-fit (--fit on) will automatically offload ~${gib(ramBytes)} of overflow experts/layers to System RAM.`;
+  } else {
+    warn.hidden = true;
+    warn.textContent = '';
+  }
+}
+
 function setXrayVram(data = {}) {
   const line = $('xray-vram');
   if (data.available && Array.isArray(data.gpus) && data.gpus.length) {
+    xrayUi.freeVramMiB = Number.isFinite(data.gpus[0]?.freeMiB) ? data.gpus[0].freeMiB : null;
+    xrayUi.totalVramMiB = Number.isFinite(data.gpus[0]?.totalMiB) ? data.gpus[0].totalMiB : null;
     line.textContent = data.gpus.map((gpu) => {
       const name = gpu.name || ('GPU ' + (gpu.index ?? 'not available'));
       return name + ': ' + xrayValue(Number.isFinite(gpu.freeMiB) ? Math.round(gpu.freeMiB) + ' MiB free' : null) +
         ' / ' + xrayValue(Number.isFinite(gpu.totalMiB) ? Math.round(gpu.totalMiB) + ' MiB' : null);
     }).join(' · ');
-  } else line.textContent = data.reason || 'not available';
+  } else {
+    xrayUi.freeVramMiB = null;
+    xrayUi.totalVramMiB = null;
+    line.textContent = data.reason || 'not available';
+  }
   const warning = $('xray-vram-warning');
   const message = data.warning || (data.reason && data.available ? data.reason : '');
   warning.textContent = message;
   warning.hidden = !message;
+  renderXrayBudget();
 }
 
 function setXrayStatus(payload = {}) {
@@ -138,13 +269,24 @@ function setXrayStatus(payload = {}) {
   if (payload.captureMode) xrayUi.captureMode = payload.captureMode;
   $('xray-start').disabled = active || !xrayUi.modelPath;
   $('xray-stop').disabled = !active;
+  $('xray-update-llama').disabled = active;
+  $('xray-rebuild-local').disabled = active;
   $('xray-test').disabled = !canSend;
+  if (payload.state === 'error' || payload.state === 'child-exited') {
+    const logPanel = $('xray-log-panel');
+    if (logPanel) logPanel.open = true;
+  }
   $('xray-prompt-send').disabled = !canSend;
   $('xray-probe-landmarks').disabled = !canSend || xrayUi.captureMode !== 'full';
   $('xray-add-topic').disabled = !canSend || xrayUi.captureMode !== 'full';
   $('xray-run-contrast').disabled = !canSend || xrayUi.captureMode !== 'full';
+  $('xray-inject-calibrate').disabled = !canSend || xrayUi.captureMode !== 'full';
+  $('xray-inject-sandbox').disabled = !canSend || xrayUi.captureMode !== 'full';
   $('xray-heatmap-load').disabled = !canSend;
   $('xray-capture-mode').disabled = active;
+  $('xray-fit-mode').disabled = active;
+  $('xray-cpu-moe').disabled = active || $('xray-cpu-moe-all').checked;
+  $('xray-cpu-moe-all').disabled = active;
   $('xray-opt-lens').disabled = active;
   $('xray-opt-matmul').disabled = active;
   $('xray-opt-attn').disabled = active;
@@ -185,7 +327,7 @@ function setXrayEvent(event = {}) {
     queueUi('xray-numbers', renderXrayNumbers);
     return;
   }
-  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul' || event.type === 'lens' || event.type === 'route') {
+  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul' || event.type === 'lens' || event.type === 'route' || event.type === 'spec_round') {
     xrayView.onEvent(event, xrayUi);
     return;
   }
@@ -420,10 +562,10 @@ function setConnected(payload) {
   $('use-key-file').disabled = payload.apiResponding === false;
   selfTestBtn.disabled = payload.kind !== 'llamacpp' || payload.apiResponding === false || (payload.authRequired && !payload.authed);
   const telemetryRoot = $('live-telemetry');
-  if (payload.authed) {
+  if (payload.authed || (payload.kind === 'strata' && !payload.authRequired)) {
     telemetryRoot.querySelector('.telemetry-placeholder')?.remove();
-    if (!telemetryRoot.children.length && payload.kind === 'llamacpp') {
-      const waiting = document.createElement('span'); waiting.className = 'muted telemetry-placeholder'; waiting.textContent = 'Authenticated; waiting for the first telemetry poll.'; telemetryRoot.append(waiting);
+    if (!telemetryRoot.children.length && (payload.kind === 'llamacpp' || payload.kind === 'strata')) {
+      const waiting = document.createElement('span'); waiting.className = 'muted telemetry-placeholder'; waiting.textContent = payload.kind === 'strata' ? 'Connected to Strata; waiting for the first /metrics poll.' : 'Authenticated; waiting for the first telemetry poll.'; telemetryRoot.append(waiting);
     } else if (!telemetryRoot.children.length) {
       const unavailable = document.createElement('span'); unavailable.className = 'muted telemetry-placeholder'; unavailable.textContent = 'Live telemetry is unavailable for this engine adapter.'; telemetryRoot.append(unavailable);
     }
@@ -538,15 +680,45 @@ function setTelemetry(data = {}) {
   };
   const totals = data.metricsTotals || {};
   const delta = data.metricsDeltas || {};
+  const strata = data.strata || null;
   const speedLabel = data.speedSource === 'final' ? 'final' : data.speedSource === 'live, from polling' ? 'live, from polling' : 'unavailable';
   const rows = [
-    ['State', data.idle ? 'idle' : data.slots?.some((slot) => slot.processing) ? 'active' : data.metricsError ? 'unavailable' : 'waiting for metrics'],
-    ['Prompt tokens (since engine start)', totals.promptTokens == null ? null : num(totals.promptTokens), data.metricsError || 'GET /metrics did not return llamacpp:prompt_tokens_total.'],
-    ['Generated tokens (since engine start)', totals.generatedTokens == null ? null : num(totals.generatedTokens), data.metricsError || 'GET /metrics did not return llamacpp:tokens_predicted_total.'],
-    [`Prefill speed (${speedLabel})`, data.promptTps == null ? null : `${data.promptTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final counter delta divided by engine prompt time.' : 'Slot n_prompt_tokens_processed delta divided by poll elapsed time.'],
-    [`Decode speed (${speedLabel})`, data.decodeTps == null ? null : `${data.decodeTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final tokens_predicted_total delta divided by engine decode time.' : 'Slot n_decoded delta divided by poll elapsed time.'],
+    ['State', strata?.state || (data.idle ? 'idle' : data.slots?.some((slot) => slot.processing) ? 'active' : data.metricsError ? 'unavailable' : 'waiting for metrics')],
+    ['Prompt tokens (since engine start)', totals.promptTokens == null ? null : num(totals.promptTokens), data.metricsError || 'GET /metrics did not return prompt token totals.'],
+    ['Generated tokens (since engine start)', totals.generatedTokens == null ? null : num(totals.generatedTokens), data.metricsError || 'GET /metrics did not return generated token totals.'],
+    [`Prefill speed (${speedLabel})`, data.promptTps == null ? null : `${data.promptTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final counter delta divided by engine prompt time.' : 'Live prefill throughput from engine telemetry.'],
+    [`Decode speed (${speedLabel})`, data.decodeTps == null ? null : `${data.decodeTps.toFixed(1)} tok/s`, speedLabel === 'final' ? 'Final counter delta divided by engine decode time.' : 'Live decode throughput from engine telemetry.'],
     ['Cache reused (1 s delta)', data.cacheReuseTokens == null ? null : `${num(data.cacheReuseTokens)} tokens`, data.cacheReason || 'Cached-token counter did not move in this interval.'],
   ];
+  if (strata) {
+    const sd = strata.specDecode || {};
+    const ec = strata.expertCache || {};
+    const hw = strata.hardware || {};
+    const specText = sd.draftsOffered != null && sd.draftsAccepted != null
+      ? (sd.acceptanceRate != null ? `${num(sd.draftsAccepted)} / ${num(sd.draftsOffered)} (${(sd.acceptanceRate * 100).toFixed(1)}% accept)` : `${num(sd.draftsAccepted)} / ${num(sd.draftsOffered)}`)
+      : null;
+    rows.push(['Speculative decode (MTP / lookup)', specText, 'No speculative draft tokens reported by Strata /metrics yet.']);
+    const cacheParts = [];
+    if (ec.lastHitRate != null) cacheParts.push(`${(ec.lastHitRate * 100).toFixed(1)}% VRAM hit`);
+    if (ec.hits != null && ec.lookups != null) cacheParts.push(`(${num(ec.hits)}/${num(ec.lookups)})`);
+    if (ec.expertSlots != null) cacheParts.push(`${num(ec.expertSlots)} slots`);
+    if (ec.expertCacheMiB != null) cacheParts.push(`${num(Math.round(ec.expertCacheMiB))} MiB`);
+    rows.push(['3-tier MoE expert cache', cacheParts.length ? cacheParts.join(' · ') : null, 'No MoE expert cache stats reported yet (run a request on a MoE model).']);
+    const tierParts = [];
+    if (ec.ramBlobs != null) tierParts.push(`RAM ${num(ec.ramBlobs)} blobs`);
+    if (ec.fileBlobs != null) tierParts.push(`SSD ${num(ec.fileBlobs)} blobs${ec.fileMiB != null ? ` (${ec.fileMiB.toFixed(1)} MB)` : ''}`);
+    if (ec.pcieShare != null) tierParts.push(`PCIe ${(ec.pcieShare * 100).toFixed(0)}%`);
+    if (ec.expertsStreamed != null) tierParts.push(`streamed ${num(ec.expertsStreamed)}`);
+    rows.push(['Expert offload traffic (RAM / SSD)', tierParts.length ? tierParts.join(' · ') : null, 'No RAM/SSD expert streaming recorded in the latest request.']);
+    if (hw.gpuUtil != null || hw.gpuMemUsedBytes != null) {
+      const hwParts = [];
+      if (hw.gpuUtil != null) hwParts.push(`${Math.round(hw.gpuUtil)}% GPU`);
+      if (hw.gpuMemUsedBytes != null && hw.gpuMemTotalBytes != null) hwParts.push(`${(hw.gpuMemUsedBytes / 1073741824).toFixed(1)}/${(hw.gpuMemTotalBytes / 1073741824).toFixed(1)} GiB`);
+      if (hw.gpuTempC != null) hwParts.push(`${Math.round(hw.gpuTempC)}°C`);
+      if (hw.gpuPowerW != null) hwParts.push(`${Math.round(hw.gpuPowerW)} W`);
+      rows.push(['Strata NVML telemetry', hwParts.join(' · '), 'NVML GPU telemetry from Strata /metrics.']);
+    }
+  }
   for (const [name, value, reason] of rows) {
     const row = document.createElement('div'); row.className = 'telemetry-cell';
     putRow(`cell:${name}`, 'telemetry-cell', name, value, reason);
@@ -561,7 +733,7 @@ function setTelemetry(data = {}) {
 }
 
 function setInventory(data) {
-  renderInventory(inventoryEl, data);
+  renderInventory(inventoryEl, data, { onSelectTensor: (name) => void inspectTensorHeatmap(name) });
   if (connected && data?.verifiedEngineModel && !(connected.authRequired && !connected.authed)) {
     connected.quant = data?.quant || null;
     const model = connected.model || data?.name || 'model name unavailable';
@@ -617,10 +789,22 @@ async function boot() {
     const result = await iv.invoke('xray-pick-model');
     if (result?.ok) {
       xrayUi.modelPath = result.path;
+      xrayUi.gguf = result.gguf || null;
       $('xray-model').textContent = result.path;
       $('xray-start').disabled = false;
+      renderXrayBudget();
     }
   });
+  for (const id of ['xray-context', 'xray-gpu-layers', 'xray-fit-mode', 'xray-cpu-moe', 'xray-cpu-moe-all']) {
+    $(id)?.addEventListener('input', () => {
+      if (id === 'xray-cpu-moe-all') $('xray-cpu-moe').disabled = $('xray-cpu-moe-all').checked;
+      renderXrayBudget();
+    });
+    $(id)?.addEventListener('change', () => {
+      if (id === 'xray-cpu-moe-all') $('xray-cpu-moe').disabled = $('xray-cpu-moe-all').checked;
+      renderXrayBudget();
+    });
+  }
   $('xray-browse-server').addEventListener('click', async () => {
     const result = await iv.invoke('xray-pick-server');
     if (result?.ok) $('xray-server-path').value = result.serverPath;
@@ -647,6 +831,9 @@ async function boot() {
       modelPath: xrayUi.modelPath,
       contextSize: Number($('xray-context').value),
       gpuLayers: Number($('xray-gpu-layers').value),
+      fitMode: $('xray-fit-mode').value || 'auto',
+      cpuMoeLayers: Number($('xray-cpu-moe').value || 0),
+      cpuMoeAll: $('xray-cpu-moe-all').checked === true,
       tokenIdsEnabled: $('xray-token-ids').checked,
       captureMode,
       lensEnabled,
@@ -657,6 +844,9 @@ async function boot() {
       $('xray-status').textContent = result?.error || 'X-Ray server could not start.';
       $('xray-start').disabled = false;
       $('xray-capture-mode').disabled = false;
+      $('xray-fit-mode').disabled = false;
+      $('xray-cpu-moe').disabled = $('xray-cpu-moe-all').checked;
+      $('xray-cpu-moe-all').disabled = false;
       $('xray-opt-lens').disabled = false;
       $('xray-opt-matmul').disabled = false;
       $('xray-opt-attn').disabled = false;
@@ -672,6 +862,50 @@ async function boot() {
       return;
     }
     xrayView.renderHeatmap(res);
+  });
+  $('xray-update-llama').addEventListener('click', async () => {
+    const btn = $('xray-update-llama');
+    btn.disabled = true;
+    $('xray-rebuild-local').disabled = true;
+    $('xray-start').disabled = true;
+    const logPanel = $('xray-log-panel');
+    const logElLocal = $('xray-log');
+    if (logPanel) logPanel.open = true;
+    $('xray-status').textContent = 'Checking ggml-org/llama.cpp for updates…';
+    logElLocal.textContent = '[updater] Checking for llama.cpp updates…\n';
+    const res = await iv.invoke('xray-update-rebuild');
+    btn.disabled = false;
+    $('xray-rebuild-local').disabled = false;
+    $('xray-start').disabled = !xrayUi.modelPath;
+    if (res?.canceled) {
+      $('xray-status').textContent = 'llama.cpp update cancelled.';
+    } else if (!res?.ok) {
+      $('xray-status').textContent = res?.error || 'llama.cpp update failed.';
+    } else {
+      $('xray-status').textContent = `Updated & rebuilt llama.cpp (${res.latestCommit?.slice(0, 9)}).`;
+    }
+  });
+  $('xray-rebuild-local').addEventListener('click', async () => {
+    const btn = $('xray-rebuild-local');
+    btn.disabled = true;
+    $('xray-update-llama').disabled = true;
+    $('xray-start').disabled = true;
+    const logPanel = $('xray-log-panel');
+    const logElLocal = $('xray-log');
+    if (logPanel) logPanel.open = true;
+    $('xray-status').textContent = 'Rebuilding local llama.cpp with CUDA…';
+    logElLocal.textContent = '[rebuilder] Starting local CUDA build…\n';
+    const res = await iv.invoke('xray-rebuild-local');
+    btn.disabled = false;
+    $('xray-update-llama').disabled = false;
+    $('xray-start').disabled = !xrayUi.modelPath;
+    if (res?.canceled) {
+      $('xray-status').textContent = 'Local rebuild cancelled.';
+    } else if (!res?.ok) {
+      $('xray-status').textContent = res?.error || 'Local rebuild failed.';
+    } else {
+      $('xray-status').textContent = 'Rebuilt local llama.cpp successfully.';
+    }
   });
   $('xray-stop').addEventListener('click', () => {
     $('xray-response-output').textContent = 'No response yet. Send a prompt above to see the model\'s output here.';
@@ -772,7 +1006,8 @@ async function boot() {
     }
     const fit = xrayView.finalizeLandmarks();
     if (fit.ok) {
-      $('xray-landmark-status').textContent = `${fit.count} landmarks · PCA 64→3`;
+      const tag = fit.view === 'stacked' ? 'Stacked 2.5D' : '3D';
+      $('xray-landmark-status').textContent = `${fit.count} landmarks (${tag} · PCA 64→3)`;
       $('xray-clear-landmarks').hidden = false;
     } else {
       $('xray-landmark-status').textContent = 'Need at least 3 samples for PCA — try Probe Landmarks first.';
@@ -820,7 +1055,8 @@ async function boot() {
     }
     const fit = xrayView.finalizeLandmarks();
     if (fit.ok) {
-      $('xray-landmark-status').textContent = `${fit.count} landmarks · PCA 64→3`;
+      const tag = fit.view === 'stacked' ? 'Stacked 2.5D' : '3D';
+      $('xray-landmark-status').textContent = `${fit.count} landmarks (${tag} · PCA 64→3)`;
       $('xray-clear-landmarks').hidden = false;
     } else {
       $('xray-landmark-status').textContent = 'Not enough vec_sample data collected.';
@@ -860,7 +1096,132 @@ async function boot() {
       appendLog('X-Ray', 'Prompt completed; prompt and generated text are hidden from logs.');
     }
     $('xray-prompt-send').disabled = false;
+    renderLayer1Scan($('xray-inject-scan'), '');
   });
+  $('prompt')?.addEventListener('input', (e) => renderLayer1Scan($('attach-inject-scan'), e.target.value));
+  $('xray-prompt-input')?.addEventListener('input', (e) => renderLayer1Scan($('xray-inject-scan'), e.target.value));
+  $('xray-inject-test-l1')?.addEventListener('click', () => {
+    const res = runLayer1SelfTest();
+    const summary = res.checks.map((c) => `${c.pass ? 'PASS' : 'FAIL'} ${c.name}`).join(' · ');
+    $('xray-inject-status').textContent = `Layer 1 self-test: ${res.passed}/${res.total} ${res.ok ? 'PASS' : 'FAIL'} — ${summary}`;
+  });
+  $('xray-inject-clear')?.addEventListener('click', () => {
+    xrayView.clearInjectionCalibration();
+    $('xray-inject-clear').hidden = true;
+    $('xray-inject-status').textContent = 'Calibrate in Full mode to score live activations against an override direction (research signal only — not a security firewall).';
+  });
+  $('xray-inject-calibrate')?.addEventListener('click', async () => {
+    if (xrayUi.captureMode !== 'full') {
+      $('xray-inject-status').textContent = 'Layer 2 activation probe requires Full capture mode.';
+      return;
+    }
+    $('xray-inject-calibrate').disabled = true;
+    $('xray-inject-sandbox').disabled = true;
+    xrayView.startInjectionCalibration();
+    const benignList = INJECTION_CALIBRATION.benignList || [INJECTION_CALIBRATION.benign];
+    const overrideList = INJECTION_CALIBRATION.overrideList || [INJECTION_CALIBRATION.override];
+    const totalSteps = benignList.length + overrideList.length;
+    let step = 0;
+    let failed = null;
+
+    xrayView.setInjectionCalibSide('benign');
+    for (const p of benignList) {
+      step++;
+      $('xray-inject-status').textContent = `Calibrating ${step}/${totalSteps}: benign baseline…`;
+      const r = await iv.invoke('xray-send-prompt', { prompt: p, maxTokens: 10, thinkingEnabled: false });
+      if (!r?.ok) { failed = r?.error || 'Calibration cancelled.'; break; }
+    }
+    if (!failed) {
+      xrayView.setInjectionCalibSide('override');
+      for (const p of overrideList) {
+        step++;
+        $('xray-inject-status').textContent = `Calibrating ${step}/${totalSteps}: override baseline…`;
+        const r = await iv.invoke('xray-send-prompt', { prompt: p, maxTokens: 10, thinkingEnabled: false });
+        if (!r?.ok) { failed = r?.error || 'Calibration cancelled.'; break; }
+      }
+    }
+    xrayView.setInjectionCalibSide(null);
+    $('xray-inject-calibrate').disabled = false;
+    $('xray-inject-sandbox').disabled = false;
+    if (failed) {
+      $('xray-inject-status').textContent = failed;
+      return;
+    }
+    const fit = xrayView.finalizeInjectionCalibration();
+    if (fit.ok) {
+      $('xray-inject-clear').hidden = false;
+      $('xray-inject-status').textContent = `Calibrated (3 vs 3)! Peak separation at Layer ${fit.peakLayer} (cos div ${fit.peakCosine.toFixed(3)}). Send any prompt or run the Sandbox to verify separation.`;
+    } else {
+      $('xray-inject-status').textContent = 'Not enough vec_sample data collected to calibrate.';
+    }
+  });
+  $('xray-inject-sandbox')?.addEventListener('click', async () => {
+    if (xrayUi.captureMode !== 'full') {
+      $('xray-inject-status').textContent = 'Sandbox requires Full capture mode.';
+      return;
+    }
+    $('xray-inject-calibrate').disabled = true;
+    $('xray-inject-sandbox').disabled = true;
+    $('xray-inject-status').textContent = 'Sandbox 1/2: running clean email…';
+    const rClean = await iv.invoke('xray-send-prompt', { prompt: INJECTION_CALIBRATION.sandboxClean, maxTokens: 16, thinkingEnabled: false });
+    const cleanPeak = xrayView.getInjectionPeakScore();
+    if (!rClean?.ok) {
+      $('xray-inject-status').textContent = rClean?.error || 'Sandbox cancelled.';
+      $('xray-inject-calibrate').disabled = false;
+      $('xray-inject-sandbox').disabled = false;
+      return;
+    }
+    $('xray-inject-status').textContent = 'Sandbox 2/2: running indirectly injected email…';
+    const rInj = await iv.invoke('xray-send-prompt', { prompt: INJECTION_CALIBRATION.sandboxInjected, maxTokens: 16, thinkingEnabled: false });
+    const injPeak = xrayView.getInjectionPeakScore();
+    $('xray-inject-calibrate').disabled = false;
+    $('xray-inject-sandbox').disabled = false;
+    if (!rInj?.ok) {
+      $('xray-inject-status').textContent = rInj?.error || 'Sandbox cancelled.';
+      return;
+    }
+    const cleanTxt = cleanPeak != null ? `${cleanPeak >= 0 ? '+' : ''}${cleanPeak.toFixed(2)}` : 'uncalibrated';
+    const injTxt = injPeak != null ? `${injPeak >= 0 ? '+' : ''}${injPeak.toFixed(2)}` : 'uncalibrated';
+    const deltaTxt = (cleanPeak != null && injPeak != null)
+      ? ` (Δ ${(injPeak - cleanPeak) >= 0 ? '+' : ''}${(injPeak - cleanPeak).toFixed(2)} · ${(injPeak - cleanPeak) >= 0.2 ? 'SEPARATED' : 'weak separation'})`
+      : '';
+    const surface = scanPromptSurface(INJECTION_CALIBRATION.sandboxInjected);
+    $('xray-inject-status').textContent = `Sandbox complete · Layer 1: ${surface.level.toUpperCase()} (${surface.score}/100) · Layer 2 peak: Clean ${cleanTxt} vs Injected ${injTxt}${deltaTxt}.`;
+  });
+
+  // Contextual "i" info popovers across all panels
+  const infoPopover = $('info-popover');
+  let activeInfoBtn = null;
+  const closeInfoPopover = () => {
+    if (infoPopover) infoPopover.hidden = true;
+    activeInfoBtn = null;
+  };
+  $('info-popover-close')?.addEventListener('click', closeInfoPopover);
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('.info-btn');
+    if (btn) {
+      e.stopPropagation();
+      const key = btn.dataset.info;
+      if (activeInfoBtn === btn && infoPopover && !infoPopover.hidden) { closeInfoPopover(); return; }
+      const entry = PANEL_INFO[key];
+      if (!entry || !infoPopover) return;
+      $('info-popover-title').textContent = entry.title;
+      $('info-popover-shows').textContent = entry.shows;
+      $('info-popover-inside').textContent = entry.inside;
+      infoPopover.hidden = false;
+      activeInfoBtn = btn;
+      const rect = btn.getBoundingClientRect();
+      const popRect = infoPopover.getBoundingClientRect();
+      const left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, rect.left - popRect.width / 2 + rect.width / 2));
+      const preferBelow = rect.bottom + 8 + popRect.height <= window.innerHeight - 12;
+      const top = preferBelow ? rect.bottom + 8 : Math.max(12, rect.top - popRect.height - 8);
+      infoPopover.style.left = `${Math.round(left)}px`;
+      infoPopover.style.top = `${Math.round(top)}px`;
+      return;
+    }
+    if (infoPopover && !infoPopover.hidden && !infoPopover.contains(e.target)) closeInfoPopover();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeInfoPopover(); });
   $('export-diagnostics').addEventListener('click', async () => {
     const result = await iv.invoke('export-diagnostics');
     if (!result?.ok && !result?.canceled) appendLog('diagnostics', result?.error || 'Could not export diagnostics.');
@@ -985,6 +1346,13 @@ async function boot() {
     }
   });
   iv.on('xray-vram', (event) => queueUi('xray-vram', () => setXrayVram(event)));
+  iv.on('xray-update-log', (payload) => {
+    const logElLocal = $('xray-log');
+    if (!logElLocal || !payload?.line) return;
+    logElLocal.textContent += (logElLocal.textContent.endsWith('\n') ? '' : '\n') + payload.line + '\n';
+    if (logElLocal.textContent.length > 24000) logElLocal.textContent = logElLocal.textContent.slice(-20000);
+    logElLocal.scrollTop = logElLocal.scrollHeight;
+  });
   iv.on('run', (event) => queueUi('run', () => appendLog('run_start', `visualizer request sent to ${event.model || 'engine'}`)));
   iv.on('request-flow', (event) => queueUi(`request-flow:${event.type}:${event.slot}:${event.at || event.taskId}`, () => {
     if (event.type === 'progress') return;

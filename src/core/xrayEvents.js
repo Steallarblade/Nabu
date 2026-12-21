@@ -1,4 +1,4 @@
-const TYPES = new Set(['capabilities', 'run_start', 'phase', 'prefill_progress', 'layer', 'vec_sample', 'matmul', 'lens', 'route', 'token', 'stop', 'dropped']);
+const TYPES = new Set(['capabilities', 'run_start', 'phase', 'prefill_progress', 'layer', 'vec_sample', 'matmul', 'lens', 'route', 'spec_round', 'token', 'stop', 'dropped']);
 const CAPTURE_MODES = new Set(['off', 'light', 'full']);
 const LAYER_NODES = new Set(['l_out', 'attn_residual']);
 const STOP_REASONS = new Set(['eos', 'stop', 'stop_string', 'limit', 'length', 'complete', 'cancelled', 'canceled', 'cancelled_or_error', 'abort', 'error', 'unknown']);
@@ -119,6 +119,13 @@ export function sanitizeXrayEvent(raw, { tokenIdsEnabled = false } = {}) {
     event.layer = numberOrNull(raw.layer);
     event.experts = Array.isArray(raw.experts) ? raw.experts.slice(0, 16).map((v) => numberOrNull(v)).filter((v) => v !== null) : [];
     event.weights = Array.isArray(raw.weights) ? raw.weights.slice(0, 16).map((v) => numberOrNull(v) ?? 0) : [];
+  }
+  if (type === 'spec_round') {
+    event.round = numberOrNull(raw.round);
+    event.source = safeString(raw.source, 24);
+    event.drafted = numberOrNull(raw.drafted);
+    event.accepted = numberOrNull(raw.accepted);
+    event.ms = numberOrNull(raw.ms);
   }
   if (type === 'token') {
     event.token_idx = numberOrNull(raw.token_idx);

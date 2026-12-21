@@ -3,7 +3,7 @@
 // ever touches window.iv below.
 import { contextBridge, ipcRenderer } from 'electron';
 
-const CHANNELS = ['detected', 'status', 'stats', 'token', 'connected', 'model', 'run', 'run-end', 'params', 'advanced', 'gguf', 'flow', 'diagnostics', 'diagnostic-endpoint', 'diagnostic-endpoints', 'engine-settings', 'model-info', 'telemetry', 'request-flow', 'trigger', 'collectors', 'xray-status', 'xray-event', 'xray-vram', 'xray-prompt-stream'];
+const CHANNELS = ['detected', 'status', 'stats', 'token', 'connected', 'model', 'run', 'run-end', 'params', 'advanced', 'gguf', 'flow', 'diagnostics', 'diagnostic-endpoint', 'diagnostic-endpoints', 'engine-settings', 'model-info', 'telemetry', 'request-flow', 'trigger', 'collectors', 'xray-status', 'xray-event', 'xray-vram', 'xray-prompt-stream', 'xray-update-log'];
 
 contextBridge.exposeInMainWorld('iv', {
   async invoke(name, arg = {}) {

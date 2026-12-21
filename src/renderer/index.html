@@ -25,7 +25,7 @@
         <h3>Engine</h3>
         <div id="engines" class="engine-list"><span class="muted">No engine detected</span></div>
         <label class="field-label" for="observation-mode">Observation mode</label>
-        <select id="observation-mode"><option value="off">Off · no engine metrics</option><option value="light" selected>Light · API counters</option><option value="full" disabled>Full · X-Ray host required</option></select>
+        <select id="observation-mode"><option value="off">Off · no engine metrics</option><option value="light" selected>Light · API counters</option></select>
         <label class="field-label" for="model-select">Loaded model</label>
         <select id="model-select" disabled><option>Connect to an engine</option></select>
         <details class="settings-panel" open>
@@ -55,6 +55,27 @@
             <label>Context size<input id="xray-context" type="number" min="128" max="1048576" step="128" value="4096"></label>
             <label>GPU layers<input id="xray-gpu-layers" type="number" min="-1" max="4096" step="1" value="99"></label>
           </div>
+          <label class="field-label" for="xray-fit-mode">Memory placement</label>
+          <select id="xray-fit-mode" class="xray-select">
+            <option value="auto" selected>Auto-fit (--fit on · safe for 35B+)</option>
+            <option value="manual">Manual (--fit off · strict -ngl &amp; MoE offload)</option>
+          </select>
+          <div id="xray-manual-offload" class="xray-manual-offload" hidden>
+            <label>CPU MoE layers (--n-cpu-moe)<input id="xray-cpu-moe" type="number" min="0" max="4096" step="1" value="0"></label>
+            <label title="Offload all MoE expert tensors (.ffn_.*_exps.) to System RAM while keeping attention on GPU"><input id="xray-cpu-moe-all" type="checkbox"> All MoE experts on CPU (-ot)</label>
+          </div>
+          <div id="xray-budget-box" class="xray-budget-box" hidden>
+            <div class="xray-budget-head"><span>Est. VRAM / RAM split <button type="button" class="info-btn" data-info="budget" aria-label="Explain VRAM/RAM split">i</button></span><span id="xray-budget-tag" class="muted"></span></div>
+            <div class="xray-budget-track">
+              <div id="xray-budget-vram-attn" class="xb-seg xb-attn" title="GPU Attention / Dense / Embeddings"></div>
+              <div id="xray-budget-vram-exp" class="xb-seg xb-exp" title="GPU MoE Experts"></div>
+              <div id="xray-budget-vram-kv" class="xb-seg xb-kv" title="Est. KV Cache + Overhead"></div>
+              <div id="xray-budget-ram" class="xb-seg xb-ram" title="System RAM (CPU Layers / Offloaded MoE Experts)"></div>
+              <div id="xray-budget-limit" class="xb-limit" title="Free VRAM limit"></div>
+            </div>
+            <div id="xray-budget-meta" class="xray-budget-meta"></div>
+            <div id="xray-budget-warn" class="xray-warning" hidden></div>
+          </div>
           <label class="field-label" for="xray-capture-mode">Capture mode <span class="muted">(stop server to change)</span></label>
           <select id="xray-capture-mode" class="xray-select">
             <option value="off">Off · counters &amp; phases only</option>
@@ -72,6 +93,8 @@
             <button class="action" id="xray-start">Run with X-Ray</button>
             <button class="action secondary" id="xray-stop" disabled>Stop</button>
             <button class="action secondary" id="xray-test" disabled>Test message</button>
+            <button class="action secondary" id="xray-update-llama" title="Fetch latest ggml-org/llama.cpp, re-apply xray.patch, and rebuild with CUDA">Update llama.cpp</button>
+            <button class="action secondary" id="xray-rebuild-local" title="Rebuild your local llama.cpp folder with CUDA without fetching from GitHub">Rebuild local</button>
           </div>
           <div id="xray-status" class="xray-status">X-Ray is stopped.</div>
           <div class="xray-metrics">
@@ -85,8 +108,8 @@
             <div><span>Dropped events</span><b id="xray-dropped">not available</b></div>
             <div><span>Token IDs</span><b id="xray-token-mode">not available</b></div>
           </div>
-          <details class="xray-log-panel">
-            <summary>Diagnostics · recent server output</summary>
+          <details id="xray-log-panel" class="xray-log-panel">
+            <summary>Server Diagnostics &amp; Build Output</summary>
             <pre id="xray-log">No server output.</pre>
           </details>
         </section>        <details class="diagnostics-panel">
@@ -116,6 +139,7 @@
         <div class="divider"></div>
         <h3>Measure a request</h3>
         <textarea id="prompt" rows="4" placeholder="Enter a prompt. The app sends it only when you click Measure."></textarea>
+        <div id="attach-inject-scan" class="inject-scan-bar level-clean">Layer 1 passive scan: clean (heuristic · in-memory)</div>
         <button class="action" id="measure" disabled>Measure request</button>
         <p class="muted small">This generates text on the selected engine. No probe runs automatically.</p>
         <div id="capabilities" class="capabilities"></div>
@@ -130,8 +154,9 @@
           </div>
           <div id="xray-live-summary" class="xray-live-summary">Phase: idle · Token #0 · Speed: — · Cache: — · Dropped: 0</div>
           <div id="xray-loop-diagram" class="xray-loop-bar">
-            <span class="loop-label">Inner loop:</span>
+            <span class="loop-label">Inner loop <button type="button" class="info-btn" data-info="inner-loop" aria-label="Explain Inner loop">i</button>:</span>
             <span class="loop-node" data-loop="prefill">Prefill</span><span class="loop-arrow">→</span>
+            <span class="loop-node" data-loop="spec" hidden>Draft / Verify</span><span class="loop-arrow" data-loop-arrow="spec" hidden>→</span>
             <span class="loop-node" data-loop="forward">Forward (0..N)</span><span class="loop-arrow">→</span>
             <span class="loop-node" data-loop="thinking">Thinking</span><span class="loop-arrow">/</span>
             <span class="loop-node" data-loop="answering">Answering</span><span class="loop-arrow">→</span>
@@ -147,6 +172,7 @@
             <button class="action" id="xray-prompt-send" disabled>Send to X-Ray</button>
             <button class="action secondary" id="xray-prompt-cancel" disabled>Cancel</button>
           </div>
+          <div id="xray-inject-scan" class="inject-scan-bar level-clean">Layer 1 passive scan: clean (heuristic · in-memory)</div>
           <details id="xray-thinking-panel" class="xray-thinking-box" hidden>
             <summary>Model thinking <span class="muted">(ephemeral · never saved or logged)</span></summary>
             <pre id="xray-thinking-output" class="xray-response-output"></pre>
@@ -161,7 +187,7 @@
         </div>
         <div class="xray-card xray-layer-card">
           <div class="xray-card-head">
-            <h3>Live Layer Strip <span class="muted small">(single-token decode)</span></h3>
+            <h3>Live Layer Strip <span class="muted small">(single-token decode)</span> <button type="button" class="info-btn" data-info="layer-strip" aria-label="Explain Live Layer Strip">i</button></h3>
             <div class="xray-card-controls">
               <select id="xray-layer-metric">
                 <option value="norm" selected>L2 norm</option>
@@ -196,11 +222,12 @@
         <div class="xray-live-grid">
           <div class="xray-card" id="xray-vec-card">
             <div class="xray-card-head">
-              <h3>3D Vector Path <span class="muted small">(projection · dbl-click reset)</span></h3>
+              <h3>3D Vector Path <span class="muted small">(projection · dbl-click reset)</span> <button type="button" class="info-btn" data-info="vector-3d" aria-label="Explain 3D Vector Path">i</button></h3>
               <div class="xray-card-controls">
-                <select id="xray-vec-mode" title="Switch between 3D PCA trajectory and Stacked Layers (2.5D)">
+                <select id="xray-vec-mode" title="Switch between 3D PCA trajectory, Stacked Layers (2.5D), and Exact Layer Compute Grid">
                   <option value="trajectory" selected>3D Trajectory</option>
                   <option value="stacked">Stacked Layers (2.5D)</option>
+                  <option value="grid">Layer Compute Grid (Exact)</option>
                 </select>
                 <select id="xray-stack-slice" hidden title="Show all layers or focus ±4 slices around active/replay layer">
                   <option value="all" selected>All layers</option>
@@ -220,7 +247,7 @@
           </div>
           <div class="xray-card">
             <div class="xray-card-head">
-              <h3>Matrices Firing <span class="muted small">(zero-copy weight names · opt-in)</span></h3>
+              <h3>Matrices Firing <span class="muted small">(zero-copy weight names · opt-in)</span> <button type="button" class="info-btn" data-info="matmuls" aria-label="Explain Matrices Firing">i</button></h3>
               <span id="xray-matmul-count" class="muted small">0 matmuls observed</span>
             </div>
             <canvas id="xray-matmul-canvas" class="xray-canvas xray-canvas-sm"></canvas>
@@ -230,14 +257,14 @@
         <div class="xray-live-grid">
           <div class="xray-card">
             <div class="xray-card-head">
-              <h3>Logit Lens <span class="muted small">(interpretive · what the model is leaning toward per layer)</span></h3>
+              <h3>Logit Lens <span class="muted small">(interpretive · what the model is leaning toward per layer)</span> <button type="button" class="info-btn" data-info="logit-lens" aria-label="Explain Logit Lens">i</button></h3>
               <span id="xray-lens-status" class="muted small">Enable Full mode + Logit Lens</span>
             </div>
             <div id="xray-lens-rows" class="xray-lens-rows"><span class="muted small">Waiting for GPU Logit Lens events…</span></div>
           </div>
           <div class="xray-card">
             <div class="xray-card-head">
-              <h3>Weight Heatmap <span class="muted small">(approximate, from quantized weights · on click)</span></h3>
+              <h3>Weight Heatmap <span class="muted small">(approximate, from quantized weights · on click)</span> <button type="button" class="info-btn" data-info="weight-heatmap" aria-label="Explain Weight Heatmap">i</button></h3>
               <span id="xray-heatmap-meta" class="muted small">No tensor inspected</span>
             </div>
             <div class="xray-topic-add-bar">
@@ -249,7 +276,7 @@
         </div>
         <div class="xray-card">
           <div class="xray-card-head">
-            <h3>MoE Expert Routing <span class="muted small">(Layers × Experts · router weights)</span></h3>
+            <h3>MoE Expert Routing <span class="muted small">(Layers × Experts · router weights)</span> <button type="button" class="info-btn" data-info="moe-routing" aria-label="Explain MoE Expert Routing">i</button></h3>
             <span id="xray-route-status" class="muted small">Dense model: every token uses the full MLP</span>
           </div>
           <canvas id="xray-route-canvas" class="xray-canvas xray-canvas-sm"></canvas>
@@ -257,7 +284,7 @@
         </div>
         <div class="xray-card">
           <div class="xray-card-head">
-            <h3>Contrast Probe <span class="muted small">(Set A vs Set B per-layer divergence · Full mode)</span></h3>
+            <h3>Contrast Probe <span class="muted small">(Set A vs Set B per-layer divergence · Full mode)</span> <button type="button" class="info-btn" data-info="contrast-probe" aria-label="Explain Contrast Probe">i</button></h3>
             <div class="xray-card-controls">
               <button class="action secondary xray-clear-btn" data-contrast-preset="style">Formal vs Casual</button>
               <button class="action secondary xray-clear-btn" data-contrast-preset="length">Concise vs Verbose</button>
@@ -270,6 +297,25 @@
             <input id="xray-contrast-b" type="text" value="yo explain gravity like we are hanging out at a cafe" placeholder="Prompt B (contrast)…">
             <button class="action" id="xray-run-contrast" disabled>Run Contrast Probe</button>
           </div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Prompt Injection &amp; Override Inspector <span class="muted small">(Layer 2 deep activation probe · experimental)</span> <button type="button" class="info-btn" data-info="injection-inspector" aria-label="Explain Prompt Injection Inspector">i</button></h3>
+            <div class="xray-card-controls">
+              <button class="action secondary xray-clear-btn" id="xray-inject-test-l1" title="Run built-in 4-case self-test on Layer 1 passive surface scanner (in-memory)">Test Layer 1</button>
+              <button class="action secondary xray-clear-btn" id="xray-inject-calibrate" disabled title="Run 3 benign vs. 3 override calibration prompts in Full mode to learn the override direction">Calibrate Override Probe</button>
+              <button class="action secondary xray-clear-btn" id="xray-inject-sandbox" disabled title="Compare a clean email vs. an indirectly injected email in Full mode (ephemeral)">Clean vs Injected Sandbox</button>
+              <button class="action secondary xray-clear-btn" id="xray-inject-clear" hidden>Clear</button>
+            </div>
+          </div>
+          <div class="xray-inject-meter-wrap">
+            <div class="xray-inject-meter-track">
+              <div class="xray-inject-meter-mid"></div>
+              <div id="xray-inject-meter-fill" class="xray-inject-meter-fill"></div>
+            </div>
+            <span id="xray-inject-score" class="muted small">Not calibrated</span>
+          </div>
+          <div id="xray-inject-status" class="muted small">Calibrate in Full mode to score live activations against an override direction (research signal only — not a security firewall).</div>
         </div>
       </div>
     </section>
@@ -292,6 +338,11 @@
     </section>
   </main>
   <footer class="legend"><span>Static model metadata</span><span>System-wide resource readings</span><span id="build-stamp">Build time unavailable</span><span>Unavailable values shown as —</span></footer>
+</div>
+<div id="info-popover" class="info-popover" role="dialog" aria-live="polite" hidden>
+  <div class="info-popover-head"><b id="info-popover-title"></b><button type="button" id="info-popover-close" class="info-popover-close" aria-label="Close">×</button></div>
+  <div class="info-popover-sec"><span>What this shows</span><p id="info-popover-shows"></p></div>
+  <div class="info-popover-sec"><span>Inside the LLM</span><p id="info-popover-inside"></p></div>
 </div>
 <script type="module" src="./app.js"></script>
 </body>

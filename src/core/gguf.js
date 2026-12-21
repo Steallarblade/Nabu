@@ -152,6 +152,50 @@ function buildLayerInventory({ filePath, version, sizeBytes, metadata, tensors }
   const architecture = String(metadata['general.architecture'] || 'unknown');
   const metaLayerCount = Number(metadata[`${architecture}.block_count`]) || 0;
   const layerCount = Math.max(metaLayerCount, maxBlock + 1);
+
+  // Compute real per-tensor byte sizes from sorted dataOffset spans in the GGUF file.
+  const sortedOffsets = tensors
+    .filter((t) => Number.isFinite(t.dataOffset) && t.dataOffset >= 0)
+    .slice()
+    .sort((a, b) => a.dataOffset - b.dataOffset);
+  const tensorByteMap = new Map();
+  for (let i = 0; i < sortedOffsets.length; i++) {
+    const cur = sortedOffsets[i];
+    const nextOffset = i + 1 < sortedOffsets.length ? sortedOffsets[i + 1].dataOffset : null;
+    const bytes = nextOffset != null && nextOffset >= cur.dataOffset ? nextOffset - cur.dataOffset : 0;
+    tensorByteMap.set(cur.name, bytes);
+  }
+  const accounted = [...tensorByteMap.values()].reduce((acc, b) => acc + b, 0);
+  if (sortedOffsets.length > 0 && Number.isFinite(sizeBytes) && sizeBytes > accounted) {
+    const last = sortedOffsets[sortedOffsets.length - 1];
+    tensorByteMap.set(last.name, Math.max(0, sizeBytes - accounted));
+  }
+
+  let embeddingBytes = 0;
+  const nonExpertLayerBytes = new Array(layerCount).fill(0);
+  const expertLayerBytes = new Array(layerCount).fill(0);
+  for (const t of tensors) {
+    const b = tensorByteMap.get(t.name) || 0;
+    const match = /^blk\.(\d+)\.(.+)$/.exec(t.name);
+    if (match) {
+      const idx = Number(match[1]);
+      if (idx >= 0 && idx < layerCount) {
+        if (/(?:_exps\.|_exp\.|_moe_)/.test(match[2])) expertLayerBytes[idx] += b;
+        else nonExpertLayerBytes[idx] += b;
+      } else {
+        embeddingBytes += b;
+      }
+    } else {
+      embeddingBytes += b;
+    }
+  }
+  const totalExpertBytes = expertLayerBytes.reduce((a, b) => a + b, 0);
+  const totalAttentionDenseBytes = nonExpertLayerBytes.reduce((a, b) => a + b, 0);
+  const embLen = Number(metadata[`${architecture}.embedding_length`]) || null;
+  const nHead = Number(metadata[`${architecture}.attention.head_count`]) || null;
+  const nHeadKv = Number(metadata[`${architecture}.attention.head_count_kv`]) || nHead || null;
+  const headDim = Number(metadata[`${architecture}.attention.key_length`]) || (embLen && nHead ? Math.round(embLen / nHead) : null);
+
   const layers = [];
   if (embedding.length) layers.push({ key: 'embedding', label: 'Embedding', index: null, tensors: embedding });
   for (let index = 0; index < layerCount; index++) layers.push({ key: `layer-${index}`, label: `Layer ${index}`, index, tensors: blocks.get(index) || [] });
@@ -160,11 +204,22 @@ function buildLayerInventory({ filePath, version, sizeBytes, metadata, tensors }
   return {
     filePath: path.resolve(filePath), fileName: path.basename(filePath), sizeBytes, version,
     architecture, name: metadata['general.name'] || path.basename(filePath, path.extname(filePath)),
-    layerCount, embeddingLength: metadata[`${architecture}.embedding_length`] || null,
+    layerCount, embeddingLength: embLen,
     contextLength: metadata[`${architecture}.context_length`] || null,
     expertCount: metadata[`${architecture}.expert_count`] || null,
     expertsPerToken: metadata[`${architecture}.expert_used_count`] || null,
     fileType: metadata['general.file_type'] ?? null, tensorCount: tensors.length, layers,
+    memoryBreakdown: {
+      totalBytes: sizeBytes,
+      embeddingBytes,
+      totalAttentionDenseBytes,
+      totalExpertBytes,
+      hasMoeExperts: totalExpertBytes > 0,
+      nonExpertLayerBytes,
+      expertLayerBytes,
+      nHeadKv,
+      headDim,
+    },
     capabilities: { tensors: 'measured-from-gguf', activations: 'not-available-without-engine-hook', routing: 'not-available-without-engine-hook', attention: 'not-available-without-engine-hook' },
   };
 }

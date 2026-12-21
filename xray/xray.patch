@@ -1,639 +1,82 @@
-diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
-index 4f3fa2458..2fc70660c 100644
---- a/tools/server/CMakeLists.txt
-+++ b/tools/server/CMakeLists.txt
-@@ -17,6 +17,7 @@ add_library(${TARGET} STATIC
-     server-decision.h
-     server-context.cpp
-     server-context.h
-+    ${CMAKE_SOURCE_DIR}/../xray/xray.cpp
-     server-realtime.cpp
-     server-realtime.h
-     server-stream.cpp
-@@ -35,6 +36,7 @@ endif()
- 
- target_include_directories(${TARGET} PRIVATE ../mtmd)
- target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
-+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/../xray)
- target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
- 
- # llama-server-impl: server logic, reusable by app
-@@ -56,6 +58,7 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
- 
- target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
- target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
-+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/../xray)
- target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
- 
- add_dependencies(${TARGET} llama-ui-assets)
-diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5a44bb7b3..ce616906c 100644
---- a/tools/server/server-context.cpp
-+++ b/tools/server/server-context.cpp
-@@ -22,8 +22,10 @@
- #include "mtmd.h"
- #include "mtmd-helper.h"
- #include "base64.hpp"
-+#include "xray.h"
- 
- #include <algorithm>
-+#include <chrono>
- #include <cstddef>
- #include <cinttypes>
- #include <deque>
-@@ -45,6 +47,134 @@
- 
- constexpr int HTTP_POLLING_SECONDS = 1;
- 
-+static bool is_loopback_remote(const std::string & address) {
-+    return address == "::1" || address == "127.0.0.1" ||
-+        address.rfind("127.", 0) == 0 || address.rfind("::ffff:127.", 0) == 0;
-+}
-+
-+static json xray_capabilities_to_json(const xray_graph_capabilities & caps) {
-+    auto cap_entry = [&](const char * name, bool available, const char * missing_reason) {
-+        json item = {{"name", name}, {"available", available}};
-+        if (!available) {
-+            item["reason"] = caps.probed ? missing_reason : "graph not probed yet (waiting for first decode step)";
-+        }
-+        return item;
-+    };
-+
-+    return json::array({
-+        cap_entry("l_out", caps.has_l_out, "no l_out-N f32 layer output nodes found in compute graph"),
-+        cap_entry("attn_residual", caps.has_attn_residual, "no attn_residual-N nodes found in compute graph"),
-+        cap_entry("ffn_out", caps.has_ffn_out, "no ffn_out-N nodes found in compute graph"),
-+        cap_entry("matmul", caps.has_matmul_weights, "no named MUL_MAT weight sources found in compute graph"),
-+        cap_entry("moe_route", caps.has_moe_route, "dense model: no MoE routing or MUL_MAT_ID nodes in compute graph"),
-+        cap_entry("result_norm", caps.has_result_norm, "no result_norm node found in compute graph"),
-+        cap_entry("result_output", caps.has_result_output, "no result_output node found in compute graph"),
-+    });
-+}
-+
-+static json xray_event_to_json(const xray_event_record & event) {
-+    const char * type = "unknown";
-+    switch (event.type) {
-+        case xray_event_type::run_start:        type = "run_start"; break;
-+        case xray_event_type::phase:            type = "phase"; break;
-+        case xray_event_type::prefill_progress: type = "prefill_progress"; break;
-+        case xray_event_type::layer:            type = "layer"; break;
-+        case xray_event_type::vec_sample:       type = "vec_sample"; break;
-+        case xray_event_type::matmul:           type = "matmul"; break;
-+        case xray_event_type::lens:             type = "lens"; break;
-+        case xray_event_type::route:            type = "route"; break;
-+        case xray_event_type::token:            type = "token"; break;
-+        case xray_event_type::stop:             type = "stop"; break;
-+    }
-+
-+    json row = {
-+        {"type", type}, {"seq", event.seq}, {"ts_ms", event.timestamp_ms},
-+        {"run_id", event.run_id}, {"slot", event.slot_id},
-+    };
-+    if (event.type == xray_event_type::run_start) {
-+        row["prompt_tokens"] = event.prompt_tokens;
-+        row["capture"] = xray_capture_mode_name(event.capture_mode);
-+        row["probed"] = event.caps.probed;
-+        if (event.caps.probed) {
-+            row["n_layers"] = event.caps.n_layers;
-+            row["hidden_size"] = event.caps.hidden_size;
-+            if (event.caps.n_experts > 0) {
-+                row["n_experts"] = event.caps.n_experts;
-+                row["n_experts_used"] = event.caps.n_experts_used;
-+            }
-+        }
-+        row["capabilities"] = xray_capabilities_to_json(event.caps);
-+    } else if (event.type == xray_event_type::phase) {
-+        row["phase"] = event.phase == xray_phase::prefill ? "prefill" : "decode";
-+        if (event.phase == xray_phase::decode) {
-+            row["cached_tokens"] = event.cached_tokens;
-+            row["prompt_tokens_processed"] = event.prompt_tokens_processed;
-+        }
-+    } else if (event.type == xray_event_type::prefill_progress) {
-+        row["processed"] = event.prefill_processed;
-+        row["total"] = event.prefill_total;
-+    } else if (event.type == xray_event_type::layer) {
-+        row["token_idx"] = event.token_index;
-+        row["layer"] = event.layer_index;
-+        row["node"] = event.node_kind;
-+        row["norm"] = event.norm;
-+        row["mean"] = event.mean;
-+        row["std"] = event.std_dev;
-+        row["max_abs"] = event.max_abs;
-+        row["ms"] = event.duration_ms;
-+    } else if (event.type == xray_event_type::vec_sample) {
-+        row["token_idx"] = event.token_index;
-+        row["layer"] = event.layer_index;
-+        row["node"] = event.node_kind;
-+        json values = json::array();
-+        for (int32_t i = 0; i < XRAY_VEC_SAMPLE_DIM; ++i) {
-+            values.push_back(event.vec_sample[i]);
-+        }
-+        row["values"] = std::move(values);
-+    } else if (event.type == xray_event_type::matmul) {
-+        row["token_idx"] = event.token_index;
-+        row["layer"] = event.layer_index;
-+        row["tensor"] = event.tensor_name;
-+        row["node"] = event.node_kind;
-+    } else if (event.type == xray_event_type::lens) {
-+        row["token_idx"] = event.token_index;
-+        row["layer"] = event.layer_index;
-+        json top = json::array();
-+        for (int32_t i = 0; i < event.lens_count && i < XRAY_LENS_TOP_K; ++i) {
-+            top.push_back({
-+                {"token", event.lens_top[i].token_text},
-+                {"id", event.lens_top[i].token_id},
-+                {"p", event.lens_top[i].prob},
-+            });
-+        }
-+        row["top"] = std::move(top);
-+    } else if (event.type == xray_event_type::route) {
-+        row["token_idx"] = event.token_index;
-+        row["layer"] = event.layer_index;
-+        json experts = json::array();
-+        json weights = json::array();
-+        for (int32_t i = 0; i < event.route_count && i < XRAY_ROUTE_MAX_K; ++i) {
-+            experts.push_back(event.route_experts[i]);
-+            weights.push_back(event.route_weights[i]);
-+        }
-+        row["experts"] = std::move(experts);
-+        row["weights"] = std::move(weights);
-+    } else if (event.type == xray_event_type::token) {
-+        row["token_idx"] = event.token_index;
-+        if (xray_event_token_ids_enabled()) {
-+            row["token_id"] = event.token_id;
-+        }
-+    } else if (event.type == xray_event_type::stop) {
-+        row["generated_tokens"] = event.generated_tokens;
-+        row["reason"] = event.stop_reason;
-+    }
-+    return row;
-+}
-+
-+struct xray_event_subscription {
-+    ~xray_event_subscription() { xray_event_stream_release(); }
-+};
-+
- static common_speculative_output_limits server_output_limits(const common_params & params) {
-     if (!params.mmproj.path.empty()) {
-         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
-@@ -411,6 +541,11 @@ struct server_slot {
- 
-     server_slot_stats stats;
- 
-+    bool xray_events_active = false;
-+    bool xray_decode_started = false;
-+    int32_t xray_run_id = -1;
-+    uint64_t xray_last_prefill_progress_ms = 0;
-+
-     // accepted tokens per draft position
-     // not in server_slot_stats to avoid copying to every task result
-     std::vector<uint64_t> n_accepted_per_pos;
-@@ -425,6 +560,11 @@ struct server_slot {
-     void reset() {
-         SLT_DBG(*this, "%s", "\n");
- 
-+        xray_events_active = false;
-+        xray_decode_started = false;
-+        xray_run_id = -1;
-+        xray_last_prefill_progress_ms = 0;
-+
-         spec_is_replay = false;
- 
-         last_nl_pos    = 0;
-@@ -660,6 +800,11 @@ struct server_slot {
-         if (is_processing()) {
-             GGML_ASSERT(task);
- 
-+            if (xray_events_active) {
-+                xray_event_stop(xray_run_id, id, stats.n_gen, "cancelled_or_error");
-+                xray_events_active = false;
-+            }
-+
-             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
- 
-             t_last_used = ggml_time_us();
-@@ -2100,6 +2245,16 @@ private:
- 
-         slot.task = std::make_unique<const server_task>(std::move(task));
- 
-+        const bool xray_text_task = slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL;
-+        if (xray_event_stream_enabled() && xray_text_task) {
-+            slot.xray_events_active = true;
-+            slot.xray_decode_started = false;
-+            slot.xray_run_id = slot.task->id;
-+            slot.xray_last_prefill_progress_ms = 0;
-+            xray_event_run_start(slot.xray_run_id, slot.id, slot.task->n_tokens());
-+            xray_event_phase_changed(slot.xray_run_id, slot.id, xray_phase::prefill);
-+        }
-+
-         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
-             slot.state = SLOT_STATE_PROCESSING_PROMPT;
-         } else {
-@@ -2142,6 +2297,10 @@ private:
-         const std::string token_str = result.text_to_send;
-         slot.sampled = result.tok;
- 
-+        if (slot.xray_events_active) {
-+            xray_event_token(slot.xray_run_id, slot.id, slot.stats.n_gen, result.tok);
-+        }
-+
-         slot.generated.append(token_str, result.tok);
-         if (slot.task->params.return_tokens) {
-             slot.generated_tokens.push_back(result.tok);
-@@ -2404,6 +2563,15 @@ private:
-     }
- 
-     void send_final_response(server_slot & slot) {
-+        if (slot.xray_events_active) {
-+            const char * reason = slot.stop == STOP_TYPE_EOS ? "eos"
-+                : slot.stop == STOP_TYPE_WORD ? "stop_string"
-+                : slot.stop == STOP_TYPE_LIMIT ? "limit"
-+                : "complete";
-+            xray_event_stop(slot.xray_run_id, slot.id, slot.stats.n_gen, reason);
-+            slot.xray_events_active = false;
-+        }
-+
-         auto res = std::make_unique<server_task_result_cmpl_final>();
- 
-         res->id      = slot.task->id;
-@@ -4705,17 +4873,53 @@ private:
-         }
- 
-         bool has_output = false;
-+        bool has_generated_token = false;
-         for (int i = off; i < off + batch.view.size(); ++i) {
-             has_output |= batch.tokens[i].output;
-+            has_generated_token |= !batch.tokens[i].is_prompt;
-+        }
-+
-+        bool single_token_decode = (batch.view.size() == 1 && !batch.tokens[off].is_prompt);
-+        int32_t single_run_id = -1;
-+        int32_t single_slot_id = -1;
-+        int32_t single_token_index = 0;
-+        if (single_token_decode) {
-+            const int32_t sid = batch.tokens[off].id_slot;
-+            if (sid >= 0 && sid < static_cast<int32_t>(slots.size()) && slots[sid].xray_events_active) {
-+                single_slot_id = sid;
-+                single_run_id = slots[sid].xray_run_id;
-+                single_token_index = static_cast<int32_t>(slots[sid].stats.n_gen) + 1;
-+            } else {
-+                single_token_decode = false;
-+            }
-         }
- 
-         // yield to the queue, so we can still handle metrics tasks while decoding
-         // note: the sync is done here too, so that the wait is also covered by the yield
-         int ret = 0;
-         queue_tasks.yield_to_queue([&]() {
-+            const bool capture_names = has_generated_token && xray_names_pending();
-+            const bool capture_layers = single_token_decode && xray_get_capture_mode() != xray_capture_mode::off;
-+            if (capture_names || capture_layers) {
-+                xray_begin_decode_step(single_run_id, single_slot_id, single_token_index, capture_layers);
-+            }
-             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-+            if (capture_names || capture_layers) {
-+                xray_end_decode_step();
-+            }
-             if (ret == 0 && has_output) {
-                 llama_synchronize(ctx_tgt);
-+                if (single_token_decode && xray_lens_enabled()) {
-+                    auto lens_rows = xray_compute_logit_lens();
-+                    for (auto & lr : lens_rows) {
-+                        for (int32_t j = 0; j < lr.count && j < XRAY_LENS_TOP_K; ++j) {
-+                            std::string piece = common_token_to_piece(ctx_tgt, lr.top[j].token_id, false);
-+                            std::strncpy(lr.top[j].token_text, piece.c_str(), sizeof(lr.top[j].token_text) - 1);
-+                            lr.top[j].token_text[sizeof(lr.top[j].token_text) - 1] = '\0';
-+                        }
-+                        xray_event_lens(single_run_id, single_slot_id, single_token_index, lr);
-+                    }
-+                }
-             }
-         });
- 
-@@ -4844,6 +5048,17 @@ private:
-                 if (slot.task->params.stream && slot.task->params.return_progress) {
-                     send_partial_response(slot, {}, true);
-                 }
-+                if (slot.xray_events_active && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-+                    const uint64_t now_ms = xray_monotonic_ms();
-+                    if (slot.xray_last_prefill_progress_ms == 0 || now_ms - slot.xray_last_prefill_progress_ms >= 250) {
-+                        slot.xray_last_prefill_progress_ms = now_ms;
-+                        xray_event_prefill_progress(
-+                            slot.xray_run_id,
-+                            slot.id,
-+                            static_cast<int32_t>(slot.prompt.n_tokens()),
-+                            static_cast<int32_t>(slot.task->n_tokens()));
-+                    }
-+                }
-             }
- 
-             if (!is_inside_view(slot.i_batch)) {
-@@ -4878,6 +5093,15 @@ private:
- 
-                 // prompt evaluated for next-token prediction
-                 slot.state = SLOT_STATE_GENERATING;
-+                if (slot.xray_events_active && !slot.xray_decode_started) {
-+                    xray_event_phase_changed(
-+                        slot.xray_run_id,
-+                        slot.id,
-+                        xray_phase::decode,
-+                        static_cast<int32_t>(slot.stats.n_prompt_cached),
-+                        static_cast<int32_t>(slot.stats.n_prompt_processed));
-+                    slot.xray_decode_started = true;
-+                }
- 
-                 if (slot.can_speculate()) {
-                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
-@@ -5780,6 +6004,123 @@ void server_routes::init_routes() {
-         return res;
-     };
- 
-+    this->get_xray_events = [this](const server_http_req & req) {
-+        auto res = std::make_unique<server_http_res>();
-+        if (!is_loopback_remote(req.remote_addr)) {
-+            res->status = 403;
-+            res->data = safe_json_to_str({{"error", "X-Ray events are available only over loopback."}});
-+            return res;
-+        }
-+        if (!xray_event_stream_enabled()) {
-+            res->status = 503;
-+            res->data = safe_json_to_str({{"error", "Set XRAY_EVENTS=1 before starting xray-server."}});
-+            return res;
-+        }
-+        if (!xray_event_stream_claim()) {
-+            res->status = 409;
-+            res->data = safe_json_to_str({{"error", "An X-Ray event stream is already connected."}});
-+            return res;
-+        }
-+
-+        res->content_type = "text/event-stream; charset=utf-8";
-+        res->headers["Cache-Control"] = "no-cache";
-+        res->headers["X-Accel-Buffering"] = "no";
-+        auto subscription = std::make_shared<xray_event_subscription>();
-+        auto should_stop = req.should_stop;
-+        uint64_t last_dropped = xray_event_dropped();
-+        const bool token_ids_enabled = xray_event_token_ids_enabled();
-+        bool sent_capabilities = false;
-+        uint64_t last_sent_ms = xray_monotonic_ms();
-+        res->next = [subscription, should_stop = std::move(should_stop), last_dropped, token_ids_enabled, sent_capabilities, last_sent_ms](std::string & chunk) mutable {
-+            if (should_stop()) {
-+                return false;
-+            }
-+            if (!sent_capabilities) {
-+                sent_capabilities = true;
-+                last_sent_ms = xray_monotonic_ms();
-+                chunk = "data: " + safe_json_to_str({
-+                    {"type", "capabilities"},
-+                    {"token_ids_enabled", token_ids_enabled},
-+                    {"capture", xray_capture_mode_name(xray_get_capture_mode())},
-+                    {"matmul_enabled", xray_matmul_enabled()},
-+                    {"attn_residual_enabled", xray_attn_residual_enabled()},
-+                    {"lens_enabled", xray_lens_enabled()},
-+                }) + "\n\n";
-+                return true;
-+            }
-+            for (;;) {
-+                xray_event_record event{};
-+                if (xray_event_pop(event)) {
-+                    last_sent_ms = xray_monotonic_ms();
-+                    chunk = "data: " + xray_event_to_json(event).dump() + "\n\n";
-+                    return true;
-+                }
-+                const uint64_t dropped = xray_event_dropped();
-+                if (dropped != last_dropped) {
-+                    last_dropped = dropped;
-+                    last_sent_ms = xray_monotonic_ms();
-+                    chunk = "data: " + safe_json_to_str({{"type", "dropped"}, {"count", dropped}}) + "\n\n";
-+                    return true;
-+                }
-+                if (should_stop()) {
-+                    return false;
-+                }
-+                const uint64_t now_ms = xray_monotonic_ms();
-+                if (now_ms >= last_sent_ms + 1000) {
-+                    last_sent_ms = now_ms;
-+                    chunk = ": keepalive\n\n";
-+                    return true;
-+                }
-+                const uint64_t remaining_ms = (last_sent_ms + 1000) - now_ms;
-+                const uint32_t wait_ms = static_cast<uint32_t>(std::min<uint64_t>(remaining_ms, 100));
-+                xray_event_wait(wait_ms);
-+            }
-+        };
-+        return res;
-+    };
-+
-+    this->get_xray_weight_heatmap = [this](const server_http_req & req) {
-+        auto res = std::make_unique<server_http_res>();
-+        if (!is_loopback_remote(req.remote_addr)) {
-+            res->status = 403;
-+            res->data = safe_json_to_str({{"error", "X-Ray weight heatmaps are available only over loopback."}});
-+            return res;
-+        }
-+        if (!xray_event_stream_enabled()) {
-+            res->status = 503;
-+            res->data = safe_json_to_str({{"error", "Set XRAY_EVENTS=1 before starting xray-server."}});
-+            return res;
-+        }
-+        const std::string name = req.get_param("name");
-+        if (name.empty()) {
-+            res->status = 400;
-+            res->data = safe_json_to_str({{"error", "Missing required query parameter: name"}});
-+            return res;
-+        }
-+        int32_t size = 64;
-+        const std::string size_str = req.get_param("size", "64");
-+        try { size = std::stoi(size_str); } catch (...) { size = 64; }
-+        const auto hm = xray_get_weight_heatmap(name, size);
-+        if (!hm.ok) {
-+            res->status = 404;
-+            res->data = safe_json_to_str({{"error", hm.error}});
-+            return res;
-+        }
-+        json hm_json = {
-+            {"name", hm.name},
-+            {"dtype", hm.dtype},
-+            {"dims", json::array({hm.dim0, hm.dim1})},
-+            {"rows", hm.rows},
-+            {"cols", hm.cols},
-+            {"min", hm.min_val},
-+            {"max", hm.max_val},
-+            {"approximate", true},
-+            {"values", hm.values},
-+        };
-+        res->data = safe_json_to_str(hm_json);
-+        return res;
-+    };
-+
-     this->get_metrics = [this](const server_http_req & req) {
-         auto res = create_response(true);
-         if (!params.endpoint_metrics) {
-diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 4b145cb8a..f0004c269 100644
---- a/tools/server/server-context.h
-+++ b/tools/server/server-context.h
-@@ -110,6 +110,8 @@ struct server_routes {
-     // they won't be called until ctx_http.is_ready is set to true
-     server_http_context::handler_t get_health;
-     server_http_context::handler_t get_metrics;
-+    server_http_context::handler_t get_xray_events;
-+    server_http_context::handler_t get_xray_weight_heatmap;
-     server_http_context::handler_t get_slots;
-     server_http_context::handler_t post_slots;
-     server_http_context::handler_t get_props;
-diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
-index cf147c7e7..b4e12f936 100644
+diff --cc tools/server/server-http.cpp
+index 41bf26a4b,b4e12f936..000000000
 --- a/tools/server/server-http.cpp
 +++ b/tools/server/server-http.cpp
-@@ -259,8 +259,9 @@ bool server_http_context::init_listener(const common_params & params) {
-     }();
- 
-     auto middleware_validate_api_key = [api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
--        // If API key is not set, skip validation
--        if (api_keys.empty()) {
-+        const bool xray_stream = req.path.rfind("/xray/", 0) == 0;
-+        // Keep existing no-key behavior for other endpoints, but fail closed for X-Ray.
-+        if (api_keys.empty() && !xray_stream) {
-             return true;
-         }
- 
-@@ -269,16 +270,19 @@ bool server_http_context::init_listener(const common_params & params) {
-             return true;
-         }
- 
--        // Check for API key in the Authorization header
-+        // Require an actual Bearer header on the X-Ray event stream.
-+        static const std::string prefix = "Bearer ";
-         std::string req_api_key = req.get_header_value("Authorization");
--        if (req_api_key.empty()) {
--            // retry with anthropic header
-+        if (xray_stream) {
-+            if (req_api_key.rfind(prefix, 0) != 0) {
-+                req_api_key.clear();
-+            }
-+        } else if (req_api_key.empty()) {
-+            // Other endpoints may use the Anthropic-compatible header.
-             req_api_key = req.get_header_value("X-Api-Key");
-         }
- 
--        // remove the "Bearer " prefix if needed
--        static std::string prefix = "Bearer ";
--        if (req_api_key.substr(0, prefix.size()) == prefix) {
-+        if (req_api_key.rfind(prefix, 0) == 0) {
-             req_api_key = req_api_key.substr(prefix.size());
-         }
- 
-@@ -330,10 +334,11 @@ bool server_http_context::init_listener(const common_params & params) {
- 
-     // register server middlewares
-     srv->set_pre_routing_handler([&params, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
--        if (params.cors_credentials && params.cors_origins == "*") {
-+        const bool xray_stream = req.path.rfind("/xray/", 0) == 0;
-+        if (!xray_stream && params.cors_credentials && params.cors_origins == "*") {
-             // special case: echo back the Origin header to allow any origin to access the server with credentials
-             res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
--        } else if (params.cors_origins == "localhost") {
-+        } else if (!xray_stream && params.cors_origins == "localhost") {
-             // special case: only reflect the Origin header if it is a localhost origin
-             std::string origin = req.get_header_value("Origin");
-             if (!origin.empty() && origin_is_localhost(origin)) {
-@@ -341,11 +346,11 @@ bool server_http_context::init_listener(const common_params & params) {
-             } else if (!origin.empty()) {
-                 SRV_WRN("(CORS) skip non-localhost origin: %s\n", origin.c_str());
-             }
--        } else {
-+        } else if (!xray_stream) {
-             res.set_header("Access-Control-Allow-Origin", params.cors_origins);
-         }
--        // If this is OPTIONS request, skip validation because browsers don't include Authorization header
--        if (req.method == "OPTIONS") {
-+        // Only the other APIs implement cross-origin preflight. X-Ray remains same-origin/desktop-only.
-+        if (req.method == "OPTIONS" && !xray_stream) {
-             res.set_header("Access-Control-Allow-Credentials", params.cors_credentials ? "true" : "false");
-             res.set_header("Access-Control-Allow-Methods",     params.cors_methods);
-             res.set_header("Access-Control-Allow-Headers",     params.cors_headers);
-@@ -683,6 +688,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
-             build_query_string(req),
-             req.body,
-             {},
-+            req.remote_addr,
-             req.is_connection_closed
-         });
-         server_http_res_ptr response = handler(*request);
-@@ -734,6 +740,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
-             build_query_string(req),
-             body,
-             std::move(files),
-+            req.remote_addr,
-             req.is_connection_closed
-         });
-         server_http_res_ptr response = handler(*request);
-@@ -786,6 +793,7 @@ void server_http_context::ws(const std::string & path, const server_http_context
-             build_query_string(req),
-             req.body,
-             {},
-+            req.remote_addr,
-             should_stop
-         };
-         handler(request, conn);
-@@ -805,6 +813,7 @@ void server_http_context::del(const std::string & path, const server_http_contex
-             build_query_string(req),
-             req.body,
-             {},
-+            req.remote_addr,
-             req.is_connection_closed
-         });
-         server_http_res_ptr response = handler(*request);
-@@ -964,6 +973,7 @@ void server_http_context::register_gcp_compat() const {
-                         req.query_string,
-                         payload.dump(),
-                         {},
-+                        req.remote_addr,
-                         req.should_stop,
-                     };
- 
-diff --git a/tools/server/server-http.h b/tools/server/server-http.h
-index d123535e8..3f1f8b61c 100644
---- a/tools/server/server-http.h
-+++ b/tools/server/server-http.h
-@@ -53,6 +53,7 @@ struct server_http_req {
-     std::string query_string; // query parameters string (e.g. "action=save")
-     std::string body;
-     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
-+    std::string remote_addr;
-     const std::function<bool()> & should_stop;
- 
-     std::string get_param(const std::string & key, const std::string & def = "") const {
-diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 4e838cb10..4d41139ce 100644
---- a/tools/server/server.cpp
-+++ b/tools/server/server.cpp
-@@ -12,6 +12,7 @@
- #include "fit.h"
- #include "llama.h"
- #include "log.h"
-+#include "xray.h"
- 
- #include <atomic>
- #include <clocale>
-@@ -170,6 +171,8 @@ static bool server_prepare_params(common_params & params, server_role_type role_
- static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
-     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-+    ctx_http.get ("/xray/events",               ex_wrapper(routes.get_xray_events));
-+    ctx_http.get ("/xray/weight-heatmap",       ex_wrapper(routes.get_xray_weight_heatmap));
-     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
-     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
-     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
-@@ -626,6 +629,11 @@ static int server_run_instance(common_params & params, server_role & role, commo
-     // note: this is guaranteed to out-live ctx_http and tools
-     server_mcp mcp_mgr;
- 
-+    // Register before server_context loads the model and creates its llama context.
-+    xray_initialize();
-+    params.cb_eval = xray_eval_callback;
-+    params.cb_eval_user_data = xray_callback_user_data();
-+
-     // struct that contains llama context and inference
-     server_context ctx_server;
-     server_routes  routes(params, ctx_server);
+@@@ -417,45 -332,25 +421,46 @@@ bool server_http_context::init_listener
+          return true;
+      };
+  
+ +    // a router child has no API key; the router strips the browser headers, so only a browser sends them here
+ +    const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
+ +
+      // register server middlewares
+ -    srv->set_pre_routing_handler([&params, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+ +    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
++         const bool xray_stream = req.path.rfind("/xray/", 0) == 0;
+ -        if (!xray_stream && params.cors_credentials && params.cors_origins == "*") {
+ -            // special case: echo back the Origin header to allow any origin to access the server with credentials
+ -            res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+ +        if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
+ +            SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
+ +            res.status = 403;
+ +            res.set_content(
+ +                safe_json_to_str(json {
+ +                    {"error", {
+ +                        {"message", "Browser requests must go through the router"},
+ +                        {"type", "permission_error"},
+ +                        {"code", 403}
+ +                    }}
+ +                }),
+ +                "application/json; charset=utf-8"
+ +            );
+ +            return httplib::Server::HandlerResponse::Handled;
+ +        }
+-         if (params.cors_origins == "*") {
+++        if (!xray_stream && params.cors_origins == "*") {
+ +            // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
+ +            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
+-         } else if (params.cors_origins == "localhost") {
++         } else if (!xray_stream && params.cors_origins == "localhost") {
+ -            // special case: only reflect the Origin header if it is a localhost origin
+ -            std::string origin = req.get_header_value("Origin");
+ -            if (!origin.empty() && origin_is_localhost(origin)) {
+ -                res.set_header("Access-Control-Allow-Origin", origin);
+ -            } else if (!origin.empty()) {
+ -                SRV_WRN("(CORS) skip non-localhost origin: %s\n", origin.c_str());
+ -            }
+ +            // special case: same-origin only, no CORS header needed
+-         } else {
++         } else if (!xray_stream) {
+ -            res.set_header("Access-Control-Allow-Origin", params.cors_origins);
+ +            // a list of origins: the header takes one origin, never the list, so the request's
+ +            // own origin is echoed back when it is one of them, and left out otherwise
+ +            const std::string origin = req.get_header_value("Origin");
+ +            for (const auto & allowed : string_split<std::string>(params.cors_origins, ',')) {
+ +                if (!origin.empty() && string_strip(allowed) == origin) {
+ +                    res.set_header("Access-Control-Allow-Origin", origin);
+ +                    res.set_header("Vary", "Origin");
+ +                    break;
+ +                }
+ +            }
+          }
+-         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
+-         if (req.method == "OPTIONS") {
++         // Only the other APIs implement cross-origin preflight. X-Ray remains same-origin/desktop-only.
++         if (req.method == "OPTIONS" && !xray_stream) {
+              res.set_header("Access-Control-Allow-Credentials", params.cors_credentials ? "true" : "false");
+              res.set_header("Access-Control-Allow-Methods",     params.cors_methods);
+              res.set_header("Access-Control-Allow-Headers",     params.cors_headers);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f7a47cb61..4858ecffd 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2575,7 +2575,8 @@ private:
+         if (slot.xray_events_active) {
+             const char * reason = slot.stop == STOP_TYPE_EOS ? "eos"
+                 : slot.stop == STOP_TYPE_WORD ? "stop_string"
+-                : slot.stop == STOP_TYPE_LIMIT ? "limit"
++                : (slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT ||
++                   slot.stop == STOP_TYPE_LIMIT_INDENTATION || slot.stop == STOP_TYPE_LIMIT_TIME) ? "limit"
+                 : "complete";
+             xray_event_stop(slot.xray_run_id, slot.id, slot.stats.n_gen, reason);
+             slot.xray_events_active = false;

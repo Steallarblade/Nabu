@@ -3,12 +3,57 @@
 // requestAnimationFrame capped at 30 fps so the renderer stays light.
 
 import { computeContrastDivergence, computeTopicSeparationByLayer, fitPca3d, projectPca3d } from '../core/pca.js';
+import { scoreInjectionDirection } from '../core/injectionScan.js';
 
 const TARGET_FRAME_MS = 1000 / 30;
 const MAX_TRAIL_TOKENS = 6;
 
 function fmt(value, digits = 2) {
   return Number.isFinite(value) ? value.toFixed(digits) : '—';
+}
+
+function formatLensPct(prob) {
+  if (!Number.isFinite(prob) || prob <= 0) return '0%';
+  const pct = prob * 100;
+  if (pct >= 10) return `${pct.toFixed(0)}%`;
+  if (pct >= 1) return `${pct.toFixed(1)}%`;
+  if (pct >= 0.01) return `${pct.toFixed(2)}%`;
+  return '<0.01%';
+}
+
+function unitVec(vec) {
+  if (!Array.isArray(vec) || !vec.length) return vec;
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
+  const norm = Math.sqrt(sumSq);
+  if (norm < 1e-8) return vec.slice();
+  const out = new Array(vec.length);
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i] / norm;
+  return out;
+}
+
+function robustScale(values, fallback = 1e-4) {
+  if (!values.length) return fallback;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * 0.95)));
+  return Math.max(fallback, sorted[idx]);
+}
+
+function drawLabelPill(ctx, text, x, y, color) {
+  ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
+  const tw = ctx.measureText(text).width;
+  const padX = 4;
+  const boxH = 14;
+  ctx.fillStyle = 'rgba(13, 17, 19, 0.86)';
+  ctx.fillRect(x - padX, y - 10, tw + padX * 2, boxH);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 0.8;
+  ctx.globalAlpha = 0.55;
+  ctx.strokeRect(x - padX, y - 10, tw + padX * 2, boxH);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = color;
+  ctx.textAlign = 'left';
+  ctx.fillText(text, x, y);
 }
 
 function lerpColor(t) {
@@ -71,13 +116,22 @@ export function createXrayView(elements) {
     // 3D vector trajectories: array of { tokenIdx, points: Map<layer, number[]> } (full 64-dim vectors)
     trails: [],
     currentTrail: null,
-    // 3D Topic Landmarks (real PCA on measured 64-dim vec_sample vectors)
-    pca: null,
-    landmarks: [],
-    probeBuckets: new Map(),
+    // Independent per-view PCA & Topic Landmarks (3D Trajectory vs Stacked 2.5D never interfere)
+    viewProbes: {
+      trajectory: { pca: null, landmarks: [], probeBuckets: new Map() },
+      stacked: { pca: null, landmarks: [], probeBuckets: new Map() },
+    },
     probeByLayer: new Map(), // Map<layer, Map<topicId, number[][]>>
     topicSepByLayer: new Map(),
     activeProbeTopic: null,
+    activeProbeView: null,
+    // Layer 2 Deep Prompt Injection / Override Activation Probe
+    injectCalibSide: null, // 'benign' | 'override' | null
+    injectByLayerBenign: new Map(),
+    injectByLayerOverride: new Map(),
+    injectModel: null, // { peakLayer, peakCosine, meanBenign, meanOverride }
+    injectLiveScore: null,
+    injectPeakScore: null,
     // Contrast Probe (Prompt A vs Prompt B)
     contrastSide: null, // 'A' | 'B' | null
     contrastByLayerA: new Map(),
@@ -103,12 +157,22 @@ export function createXrayView(elements) {
     lensEnabled: false,
     // Logit Lens latest guesses per sampled layer: Map<layer, { tokenIdx, top: [{token, id, p}] }>
     lensByLayer: new Map(),
-    // MoE Routing (M7): Map<layer, { experts: number[], weights: number[] }>, plus running hit counts
+    // MoE Routing (M7): Map<layer, { experts: number[], weights: number[] }>, plus running hit counts & topic specialists
     nExperts: 0,
     nExpertsUsed: 0,
     routeByLayer: new Map(),
     expertHits: new Map(),
     routeTotal: 0,
+    expertTopicHits: new Map(),   // Map<"L12·E42", Map<topicId, { label, color, hits }>>
+    expertSpecialists: new Map(), // Map<"L12·E42", { topicId, label, color, share, total }>
+    liveSpecialistHits: new Map(),// Map<"L12·E42", { label, color, share, hits }>
+    lastMatmulKey: '',
+    // Speculative decoding rounds (Stage C spec_round events)
+    specRounds: 0,
+    specDrafted: 0,
+    specAccepted: 0,
+    specLastSource: null,
+    specLastMs: null,
     // Live Thinking vs Answering subphase
     subphase: null,
     thinkingChunks: 0,
@@ -154,7 +218,15 @@ export function createXrayView(elements) {
     state.lensByLayer.clear();
     state.routeByLayer.clear();
     state.expertHits.clear();
+    state.liveSpecialistHits.clear();
     state.routeTotal = 0;
+    state.specRounds = 0;
+    state.specDrafted = 0;
+    state.specAccepted = 0;
+    state.specLastSource = null;
+    state.specLastMs = null;
+    state.injectLiveScore = null;
+    state.injectPeakScore = null;
     state.subphase = null;
     state.thinkingChunks = 0;
     state.answerChunks = 0;
@@ -274,6 +346,15 @@ export function createXrayView(elements) {
       scheduleDraw();
       return;
     }
+    if (event.type === 'spec_round') {
+      state.specRounds += 1;
+      if (Number.isFinite(event.drafted) && event.drafted > 0) state.specDrafted += event.drafted;
+      if (Number.isFinite(event.accepted) && event.accepted >= 0) state.specAccepted += event.accepted;
+      if (event.source) state.specLastSource = event.source;
+      if (Number.isFinite(event.ms)) state.specLastMs = event.ms;
+      scheduleDraw();
+      return;
+    }
     if (event.type === 'prefill_progress') {
       state.phase = 'Prefill';
       state.prefillProcessed = Number.isFinite(event.processed) ? event.processed : null;
@@ -331,20 +412,37 @@ export function createXrayView(elements) {
         }
         if (node === state.nodeKind) {
           if (state.activeProbeTopic) {
+            const uVec = unitVec(event.values);
             let layerMap = state.probeByLayer.get(idx);
             if (!layerMap) { layerMap = new Map(); state.probeByLayer.set(idx, layerMap); }
             let topicVecs = layerMap.get(state.activeProbeTopic.id);
             if (!topicVecs) { topicVecs = []; layerMap.set(state.activeProbeTopic.id, topicVecs); }
-            topicVecs.push(event.values.slice());
+            topicVecs.push(uVec);
 
-            const minLayer = state.nLayers > 4 ? Math.floor(state.nLayers * 0.4) : 0;
-            if (idx >= minLayer) {
-              let bucket = state.probeBuckets.get(state.activeProbeTopic.id);
+            const targetView = state.activeProbeView || state.vecMode || 'trajectory';
+            const vp = state.viewProbes[targetView] || state.viewProbes.trajectory;
+            const totalL = Math.max(state.nLayers, idx + 1, 1);
+            const minLayer = totalL > 4 ? Math.floor(totalL * 0.38) : 0;
+            const maxLayer = targetView === 'stacked' && totalL > 6 ? Math.ceil(totalL * 0.78) : totalL - 1;
+            if (idx >= minLayer && idx <= maxLayer) {
+              let bucket = vp.probeBuckets.get(state.activeProbeTopic.id);
               if (!bucket) {
                 bucket = { topic: state.activeProbeTopic, vectors: [] };
-                state.probeBuckets.set(state.activeProbeTopic.id, bucket);
+                vp.probeBuckets.set(state.activeProbeTopic.id, bucket);
               }
-              bucket.vectors.push(event.values.slice());
+              bucket.vectors.push(uVec);
+            }
+          }
+          if (state.injectCalibSide === 'benign' || state.injectCalibSide === 'override') {
+            const targetMap = state.injectCalibSide === 'benign' ? state.injectByLayerBenign : state.injectByLayerOverride;
+            let list = targetMap.get(idx);
+            if (!list) { list = []; targetMap.set(idx, list); }
+            list.push(unitVec(event.values));
+          } else if (state.injectModel && idx === state.injectModel.peakLayer) {
+            const score = scoreInjectionDirection(unitVec(event.values), state.injectModel.meanBenign, state.injectModel.meanOverride);
+            if (score != null) {
+              state.injectLiveScore = score;
+              state.injectPeakScore = state.injectPeakScore == null ? score : Math.max(state.injectPeakScore, score);
             }
           }
           if (state.contrastSide === 'A' || state.contrastSide === 'B') {
@@ -405,7 +503,22 @@ export function createXrayView(elements) {
         state.routeByLayer.set(event.layer, { experts: event.experts, weights: event.weights || [] });
         for (const ex of event.experts) {
           if (ex + 1 > state.nExperts) state.nExperts = ex + 1;
-          state.expertHits.set(ex, (state.expertHits.get(ex) || 0) + 1);
+          const pairKey = `L${event.layer}·E${ex}`;
+          if (state.activeProbeTopic) {
+            let tMap = state.expertTopicHits.get(pairKey);
+            if (!tMap) { tMap = new Map(); state.expertTopicHits.set(pairKey, tMap); }
+            const cur = tMap.get(state.activeProbeTopic.id) || { label: state.activeProbeTopic.label, color: state.activeProbeTopic.color, hits: 0 };
+            cur.hits += 1;
+            tMap.set(state.activeProbeTopic.id, cur);
+          } else {
+            state.expertHits.set(pairKey, (state.expertHits.get(pairKey) || 0) + 1);
+            const spec = state.expertSpecialists.get(pairKey);
+            if (spec) {
+              const live = state.liveSpecialistHits.get(pairKey) || { ...spec, hits: 0 };
+              live.hits += 1;
+              state.liveSpecialistHits.set(pairKey, live);
+            }
+          }
         }
       }
       scheduleDraw();
@@ -507,14 +620,22 @@ export function createXrayView(elements) {
           : state.phase === 'Decode'
             ? (state.subphase === 'thinking' ? 'thinking' : state.subphase === 'answering' ? 'answering' : 'forward')
             : '';
+      const hasSpec = state.specRounds > 0;
+      const specNode = elements.loopDiagram.querySelector('[data-loop="spec"]');
+      const specArrow = elements.loopDiagram.querySelector('[data-loop-arrow="spec"]');
+      if (specNode) specNode.hidden = !hasSpec;
+      if (specArrow) specArrow.hidden = !hasSpec;
       for (const node of elements.loopDiagram.querySelectorAll('[data-loop]')) {
         const k = node.dataset.loop;
-        node.classList.toggle('active', k === activeKey || (state.phase === 'Decode' && k === 'forward'));
+        node.classList.toggle('active', k === activeKey || (state.phase === 'Decode' && (k === 'forward' || (k === 'spec' && hasSpec))));
       }
       if (elements.loopMeta) {
         const tStr = state.thinkingMs != null ? ` · think ${state.thinkingChunks} (${(state.thinkingMs / 1000).toFixed(1)}s)` : '';
         const aStr = state.answerMs != null ? ` · answer ${state.answerChunks} (${(state.answerMs / 1000).toFixed(1)}s)` : '';
-        elements.loopMeta.textContent = `iter ${state.tokenIdx || 0}${tStr}${aStr} · outer loop: no harness connected`;
+        const sStr = hasSpec
+          ? ` · spec ${state.specAccepted}/${state.specDrafted} (${state.specDrafted > 0 ? ((state.specAccepted / state.specDrafted) * 100).toFixed(0) : 0}%${state.specLastSource ? ` ${state.specLastSource}` : ''})`
+          : '';
+        elements.loopMeta.textContent = `iter ${state.tokenIdx || 0}${sStr}${tStr}${aStr} · outer loop: no harness connected`;
       }
     }
     if (elements.caps) {
@@ -568,13 +689,15 @@ export function createXrayView(elements) {
       row.append(tag);
       const guesses = document.createElement('div');
       guesses.className = 'xray-lens-guesses';
-      for (const g of (entry?.top || []).slice(0, 5)) {
+      const topList = (entry?.top || []).slice(0, 5);
+      for (let gi = 0; gi < topList.length; gi++) {
+        const g = topList[gi];
         const pill = document.createElement('span');
         pill.className = 'xray-lens-pill';
-        const pct = Number.isFinite(g.p) ? Math.round(g.p * 100) : 0;
+        const pctStr = formatLensPct(g.p);
         const cleanTok = String(g.token || '').replace(/\n/g, '↵').replace(/\t/g, '→') || '·';
-        pill.textContent = `${cleanTok} ${pct}%`;
-        pill.style.borderColor = pct >= 50 ? '#4fb0e8' : '#26343c';
+        pill.textContent = `${cleanTok} ${pctStr}`;
+        pill.style.borderColor = (Number.isFinite(g.p) && (g.p >= 0.5 || (gi === 0 && g.p >= 0.005))) ? '#4fb0e8' : '#26343c';
         guesses.append(pill);
       }
       row.append(guesses);
@@ -750,6 +873,10 @@ export function createXrayView(elements) {
       drawStackedLayers();
       return;
     }
+    if (state.vecMode === 'grid') {
+      drawLayerGrid();
+      return;
+    }
     const info = resizeCanvas(elements.vecCanvas);
     if (!info) return;
     const { ctx, w, h } = info;
@@ -760,12 +887,19 @@ export function createXrayView(elements) {
       drawCenteredNote(ctx, w, h, '3D Vector Path requires Full capture mode.', 'Switch Capture mode to Full and restart X-Ray.');
       return;
     }
-    if (!state.trails.length && !state.landmarks.length) {
+    const vp = state.viewProbes.trajectory;
+    const activePca = vp.pca;
+    const activeLandmarks = vp.landmarks;
+    if (!state.trails.length && !activeLandmarks.length) {
       drawCenteredNote(ctx, w, h, 'Waiting for vec_sample events…', 'Drag to orbit once tokens stream, or click Probe Landmarks.');
       return;
     }
 
-    const to3d = (vec) => (state.pca ? projectPca3d(state.pca, vec) : [vec[0] || 0, vec[1] || 0, vec[2] || 0]);
+    // Unit-normalize direction before projection so final-layer norm spikes never crush landmarks
+    const to3d = (vec) => {
+      const u = unitVec(vec);
+      return activePca ? projectPca3d(activePca, u) : [u[0] || 0, u[1] || 0, u[2] || 0];
+    };
 
     const useReplay = state.replayActive && state.recorded;
     const sourceTrails = useReplay
@@ -778,24 +912,25 @@ export function createXrayView(elements) {
       }]
       : state.trails;
 
-    // Project trails and compute robust bounding scale across trails + landmarks
-    let maxCoord = 1e-4;
+    // Project trails and compute robust 95th-percentile bounding scale across trails + landmarks
+    const coordMags = [];
     const projectedTrails = [];
     for (const trail of sourceTrails) {
       const pts = new Map();
       for (const [layer, vec] of trail.points.entries()) {
         const p3 = to3d(vec);
         pts.set(layer, p3);
-        maxCoord = Math.max(maxCoord, Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2]));
+        coordMags.push(Math.max(Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2])));
       }
       projectedTrails.push({ tokenIdx: trail.tokenIdx, points: pts });
     }
-    for (const lm of state.landmarks) {
-      maxCoord = Math.max(maxCoord, Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1]), Math.abs(lm.centroid[2]));
+    for (const lm of activeLandmarks) {
+      coordMags.push(Math.max(Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1]), Math.abs(lm.centroid[2])));
       for (const p3 of lm.cloud) {
-        maxCoord = Math.max(maxCoord, Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2]));
+        coordMags.push(Math.max(Math.abs(p3[0]), Math.abs(p3[1]), Math.abs(p3[2])));
       }
     }
+    const maxCoord = robustScale(coordMags, 1e-4) * 1.15;
 
     const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
     const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
@@ -803,7 +938,9 @@ export function createXrayView(elements) {
     const cx = w * 0.5, cyScreen = h * 0.52;
 
     const project = (x, y, z) => {
-      const nx = x / maxCoord, ny = y / maxCoord, nz = z / maxCoord;
+      const nx = Math.max(-1.6, Math.min(1.6, x / maxCoord));
+      const ny = Math.max(-1.6, Math.min(1.6, y / maxCoord));
+      const nz = Math.max(-1.6, Math.min(1.6, z / maxCoord));
       const rx = nx * cy - nz * sy;
       const rz = nx * sy + nz * cy;
       const ry = ny * cp - rz * sp;
@@ -814,7 +951,7 @@ export function createXrayView(elements) {
 
     // Draw subtle 3D axes
     const origin = project(0, 0, 0);
-    const axes = state.pca
+    const axes = activePca
       ? [
         { v: [maxCoord, 0, 0], label: 'PC1', color: '#355060' },
         { v: [0, maxCoord, 0], label: 'PC2', color: '#355060' },
@@ -837,7 +974,7 @@ export function createXrayView(elements) {
     }
 
     // Draw Topic Landmarks (clouds + labeled centroids)
-    for (const lm of state.landmarks) {
+    for (const lm of activeLandmarks) {
       ctx.fillStyle = lm.color;
       ctx.globalAlpha = 0.22;
       for (const p3 of lm.cloud) {
@@ -855,11 +992,9 @@ export function createXrayView(elements) {
       ctx.stroke();
       ctx.fillStyle = lm.color;
       ctx.beginPath();
-      ctx.arc(cp3.sx, cp3.sy, 3, 0, Math.PI * 2);
+      ctx.arc(cp3.sx, cp3.sy, 3.2, 0, Math.PI * 2);
       ctx.fill();
-      ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(lm.label, cp3.sx + 9, cp3.sy + 3);
+      drawLabelPill(ctx, lm.label, cp3.sx + 9, cp3.sy + 3, lm.color);
     }
 
     // Draw Contrast Probe A vs B divergence vector at peak layer (if probed)
@@ -938,9 +1073,9 @@ export function createXrayView(elements) {
     ctx.fillStyle = '#6f7a80';
     ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
     ctx.textAlign = 'left';
-    const modeLabel = state.pca
-      ? `PCA 64→3 of measured activations · ${state.landmarks.length} landmarks · ${nTrails} trail(s) · drag to orbit`
-      : `64→3 seeded projection · ${nTrails} token trail(s) · drag to orbit`;
+    const modeLabel = activePca
+      ? `3D PCA 64→3 (unit direction) · ${activeLandmarks.length} landmarks · ${nTrails} trail(s) · drag to orbit`
+      : `3D seeded direction · ${nTrails} token trail(s) · drag to orbit`;
     ctx.fillText(modeLabel, 10, h - 8);
   }
 
@@ -981,26 +1116,31 @@ export function createXrayView(elements) {
       maxL = Math.min(totalLayers - 1, focusCenter + 4);
     }
 
+    const vp = state.viewProbes.stacked;
+    const activePca = vp.pca;
+    const activeLandmarks = vp.landmarks;
     const to2d = (vec) => {
-      const p3 = state.pca ? projectPca3d(state.pca, vec) : [vec[0] || 0, vec[1] || 0, vec[2] || 0];
+      const u = unitVec(vec);
+      const p3 = activePca ? projectPca3d(activePca, u) : [u[0] || 0, u[1] || 0, u[2] || 0];
       return [p3[0], p3[1]];
     };
 
-    // Normalize horizontal (x, y) across visible layers + landmarks
-    let maxXY = 1e-4;
+    // Robust 95th-percentile XY normalization across visible layers + stacked landmarks
+    const xyMags = [];
     const slicePoints = [];
     for (let l = minL; l <= maxL; l++) {
       if (useReplay && l > state.replayLayer && state.stackSlice !== 'focus') continue;
       const vec = activeMap.get(l);
       if (!vec) continue;
       const [px, py] = to2d(vec);
-      maxXY = Math.max(maxXY, Math.abs(px), Math.abs(py));
+      xyMags.push(Math.max(Math.abs(px), Math.abs(py)));
       const stat = layerStatsRows instanceof Map ? layerStatsRows.get(l) : layerStatsRows[l];
       slicePoints.push({ layer: l, x: px, y: py, norm: stat?.norm ?? null, future: useReplay && l > state.replayLayer });
     }
-    for (const lm of state.landmarks) {
-      maxXY = Math.max(maxXY, Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1]));
+    for (const lm of activeLandmarks) {
+      xyMags.push(Math.max(Math.abs(lm.centroid[0]), Math.abs(lm.centroid[1])));
     }
+    const maxXY = robustScale(xyMags, 1e-4) * 1.15;
 
     const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
     const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
@@ -1064,14 +1204,30 @@ export function createXrayView(elements) {
       drawPlane(nz, stroke, fillA, lbl);
     }
 
-    // Draw Topic Landmarks on the top reference plane (z = +1.02) if PCA is active
-    for (const lm of state.landmarks) {
-      const pt = projectStack((lm.centroid[0] / maxXY) * 0.85, (lm.centroid[1] / maxXY) * 0.85, 1.02);
-      ctx.fillStyle = lm.color;
-      ctx.beginPath(); ctx.arc(pt.sx, pt.sy, 3.2, 0, Math.PI * 2); ctx.fill();
-      ctx.font = '600 9px "IBM Plex Mono", Consolas, monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(lm.label, pt.sx + 6, pt.sy + 3);
+    // Draw Topic Landmarks as vertical middle-layer beacons (38%..78% depth) instead of ceiling pins
+    const beaconLoL = Math.max(minL, Math.floor((totalLayers - 1) * 0.38));
+    const beaconHiL = Math.min(maxL, Math.ceil((totalLayers - 1) * 0.78));
+    if (activeLandmarks.length && beaconHiL >= beaconLoL) {
+      const nzLo = -0.95 + (1.9 * (beaconLoL - minL)) / span;
+      const nzHi = -0.95 + (1.9 * (beaconHiL - minL)) / span;
+      const nzMid = (nzLo + nzHi) * 0.5;
+      for (const lm of activeLandmarks) {
+        const bx = Math.max(-0.92, Math.min(0.92, (lm.centroid[0] / maxXY) * 0.85));
+        const by = Math.max(-0.92, Math.min(0.92, (lm.centroid[1] / maxXY) * 0.85));
+        const pLo = projectStack(bx, by, nzLo);
+        const pHi = projectStack(bx, by, nzHi);
+        const pMid = projectStack(bx, by, nzMid);
+        ctx.save();
+        ctx.strokeStyle = lm.color;
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(pLo.sx, pLo.sy); ctx.lineTo(pHi.sx, pHi.sy); ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = lm.color;
+        ctx.beginPath(); ctx.arc(pMid.sx, pMid.sy, 4.0, 0, Math.PI * 2); ctx.fill();
+        drawLabelPill(ctx, lm.label, pMid.sx + 8, pMid.sy + 3, lm.color);
+      }
     }
 
     // Connect layer points vertically as a glowing stack ribbon
@@ -1082,7 +1238,9 @@ export function createXrayView(elements) {
     }
     for (const spItem of slicePoints) {
       const nz = -0.95 + (1.9 * (spItem.layer - minL)) / span;
-      const pt = projectStack((spItem.x / maxXY) * 0.82, (spItem.y / maxXY) * 0.82, nz);
+      const sxNorm = Math.max(-0.98, Math.min(0.98, (spItem.x / maxXY) * 0.82));
+      const syNorm = Math.max(-0.98, Math.min(0.98, (spItem.y / maxXY) * 0.82));
+      const pt = projectStack(sxNorm, syNorm, nz);
       const frac = spItem.layer / Math.max(1, totalLayers - 1);
       if (prevPt && !spItem.future) {
         ctx.strokeStyle = lerpColor(frac);
@@ -1102,7 +1260,179 @@ export function createXrayView(elements) {
     ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
     ctx.textAlign = 'left';
     const sliceTag = state.stackSlice === 'focus' ? `Focus L${minL}..L${maxL}` : `All L0..L${totalLayers - 1}`;
-    ctx.fillText(`Stacked 2.5D (${sliceTag}) · Z = layer depth, XY = ${state.pca ? 'PC1/PC2' : 'p0/p1'}, dot size = norm · drag to orbit`, 10, h - 8);
+    const beaconTag = activeLandmarks.length ? ` · ${activeLandmarks.length} mid-layer beacons (L${beaconLoL}..L${beaconHiL})` : '';
+    ctx.fillText(`Stacked 2.5D (${sliceTag}) · Z = layer depth, XY = ${activePca ? 'PC1/PC2 (unit dir)' : 'p0/p1 (unit dir)'}, dot size = norm${beaconTag}`, 10, h - 8);
+  }
+
+  function drawLayerGrid() {
+    const info = resizeCanvas(elements.vecCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    const totalLayers = Math.max(state.nLayers, state.layersLOut.length, 1);
+    const useReplay = state.replayActive && state.recorded;
+    const layerIdx = useReplay
+      ? Math.max(0, Math.min(totalLayers - 1, state.replayLayer))
+      : state.hoverLayer >= 0
+        ? Math.max(0, Math.min(totalLayers - 1, state.hoverLayer))
+        : state.activeLayer >= 0
+          ? Math.max(0, Math.min(totalLayers - 1, state.activeLayer))
+          : 0;
+
+    const stat = useReplay
+      ? state.recorded.layersLOut.get(layerIdx)
+      : state.layersLOut[layerIdx];
+    const attnType = state.layerAttnType.get(layerIdx) || null;
+    const route = state.routeByLayer.get(layerIdx) || null;
+    const isMoe = state.nExperts > 0 || (route && route.experts.length > 0);
+    const nExperts = Math.max(state.nExperts, route ? Math.max(...route.experts, 0) + 1 : 0);
+
+    const pad = 12;
+    const topY = 26;
+    const botH = 22;
+    const innerH = Math.max(80, h - topY - botH - pad);
+    const innerW = Math.max(200, w - pad * 2);
+
+    // Header
+    ctx.fillStyle = '#cfd8de';
+    ctx.font = '600 11px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    const attnTag = attnType === 'full' ? 'Full Attention' : attnType === 'linear' ? 'Linear / SSM' : 'Attention';
+    const moeTag = isMoe ? `MoE ${nExperts} experts (top-${state.nExpertsUsed || route?.experts?.length || '?'})` : 'Dense MLP';
+    ctx.fillText(`LAYER ${layerIdx} / ${totalLayers - 1} · ${attnTag} · ${moeTag}`, pad, 17);
+
+    // 3 physical columns: [1. Residual & Norms (22%)] [2. Attention Block (26%)] [3. MLP / MoE Block (52%)]
+    const gap = 10;
+    const col1W = Math.round(innerW * 0.22);
+    const col2W = Math.round(innerW * 0.26);
+    const col3W = Math.max(80, innerW - col1W - col2W - gap * 2);
+    const x1 = pad;
+    const x2 = x1 + col1W + gap;
+    const x3 = x2 + col2W + gap;
+
+    const drawBox = (x, y, bw, bh, title, stroke = '#25353e', fill = '#11181c') => {
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, bw, bh);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, bw - 1, bh - 1);
+      if (title) {
+        ctx.fillStyle = '#7bc4ea';
+        ctx.font = '600 9px "IBM Plex Mono", Consolas, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(title, x + 7, y + 14);
+      }
+    };
+
+    // Column 1: Residual & Norms
+    drawBox(x1, topY, col1W, innerH, '1. RESIDUAL & NORMS');
+    const normLines = [
+      ['attn_norm', 'RMSNorm'],
+      ['ffn_norm', 'RMSNorm'],
+      ['L2 norm', stat?.norm != null ? stat.norm.toFixed(2) : '—'],
+      ['Max |x|', stat?.max_abs != null ? stat.max_abs.toFixed(2) : '—'],
+      ['Std dev', stat?.std != null ? stat.std.toFixed(3) : '—'],
+      ['Layer ms', stat?.ms != null ? `${stat.ms.toFixed(2)} ms` : '—'],
+    ];
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    for (let i = 0; i < normLines.length; i++) {
+      const ly = topY + 34 + i * 20;
+      if (ly > topY + innerH - 8) break;
+      ctx.fillStyle = '#7e8e97';
+      ctx.textAlign = 'left';
+      ctx.fillText(normLines[i][0], x1 + 8, ly);
+      ctx.fillStyle = '#e2e9ed';
+      ctx.textAlign = 'right';
+      ctx.fillText(normLines[i][1], x1 + col1W - 8, ly);
+    }
+
+    // Column 2: Attention Projections (Q, K, V, O)
+    drawBox(x2, topY, col2W, innerH, `2. ${attnTag.toUpperCase()}`, attnType === 'full' ? '#366987' : '#25353e');
+    const attnTiles = attnType === 'linear'
+      ? [['in_proj / qkv', 'SSM input'], ['conv1d / gate', 'Recurrent'], ['ssm_out', 'State mix'], ['attn_out', 'Residual +']]
+      : [['attn_q', 'Query proj'], ['attn_k', 'Key proj'], ['attn_v', 'Value proj'], ['attn_output', 'Output proj']];
+    const tileGap = 6;
+    const tW = Math.floor((col2W - 14 - tileGap) / 2);
+    const tH = Math.floor((innerH - 30 - tileGap) / 2);
+    const matmulActive = (state.matmulHeat[layerIdx] || 0) > 0.05 || (stat != null);
+    for (let i = 0; i < 4; i++) {
+      const tx = x2 + 7 + (i % 2) * (tW + tileGap);
+      const ty = topY + 22 + Math.floor(i / 2) * (tH + tileGap);
+      drawBox(tx, ty, tW, tH, null, matmulActive ? '#4fb0e8' : '#22313a', matmulActive ? '#15252e' : '#0f1518');
+      ctx.fillStyle = matmulActive ? '#d9eefb' : '#7e8e97';
+      ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(attnTiles[i][0], tx + tW / 2, ty + tH / 2 - 2);
+      ctx.fillStyle = '#6f818b';
+      ctx.font = '9px "IBM Plex Mono", Consolas, monospace';
+      ctx.fillText(attnTiles[i][1], tx + tW / 2, ty + tH / 2 + 12);
+    }
+
+    // Column 3: MLP / MoE Physical Grid
+    if (isMoe && nExperts > 0) {
+      drawBox(x3, topY, col3W, innerH, `3. MoE PHYSICAL EXPERTS (${nExperts} IN L${layerIdx})`);
+      const cols = Math.ceil(Math.sqrt(nExperts));
+      const rows = Math.ceil(nExperts / cols);
+      const gX = x3 + 8;
+      const gY = topY + 22;
+      const gW = Math.max(20, col3W - 16);
+      const gH = Math.max(20, innerH - 30);
+      const cw = gW / cols;
+      const ch = gH / rows;
+      const activeMap = new Map();
+      if (route) {
+        for (let i = 0; i < route.experts.length; i++) {
+          activeMap.set(route.experts[i], Number(route.weights[i]) || 0.5);
+        }
+      }
+      for (let e = 0; e < nExperts; e++) {
+        const c = e % cols;
+        const r = Math.floor(e / cols);
+        const ex = gX + c * cw;
+        const ey = gY + r * ch;
+        const spec = state.expertSpecialists.get(`L${layerIdx}·E${e}`);
+        const wt = activeMap.get(e);
+        if (wt != null) {
+          ctx.fillStyle = spec ? spec.color : lerpColor(Math.max(0.25, Math.min(1, wt)));
+          ctx.fillRect(ex + 0.5, ey + 0.5, Math.max(1.5, cw - 1), Math.max(1.5, ch - 1));
+        } else {
+          ctx.fillStyle = spec ? 'rgba(79, 176, 232, 0.14)' : '#141c20';
+          ctx.fillRect(ex + 0.5, ey + 0.5, Math.max(1.5, cw - 1), Math.max(1.5, ch - 1));
+          if (spec) {
+            ctx.strokeStyle = spec.color;
+            ctx.globalAlpha = 0.4;
+            ctx.strokeRect(ex + 0.5, ey + 0.5, Math.max(1.5, cw - 1), Math.max(1.5, ch - 1));
+            ctx.globalAlpha = 1;
+          }
+        }
+      }
+    } else {
+      drawBox(x3, topY, col3W, innerH, `3. DENSE FFN / MLP MATRICES (L${layerIdx})`);
+      const mlpTiles = [
+        ['ffn_gate.weight', 'SwiGLU Gate projection'],
+        ['ffn_up.weight', 'Up-projection (expand hidden)'],
+        ['ffn_down.weight', 'Down-projection (back to residual)'],
+      ];
+      const rowH = Math.floor((innerH - 34) / 3);
+      for (let i = 0; i < mlpTiles.length; i++) {
+        const ry = topY + 22 + i * (rowH + 4);
+        drawBox(x3 + 8, ry, col3W - 16, rowH, null, stat ? '#e8a44f' : '#22313a', stat ? '#1e1912' : '#0f1518');
+        ctx.fillStyle = stat ? '#f6d6a6' : '#8a99a2';
+        ctx.font = '600 10px "IBM Plex Mono", Consolas, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(mlpTiles[i][0], x3 + 16, ry + rowH / 2 - 1);
+        ctx.fillStyle = '#7e8e97';
+        ctx.font = '9px "IBM Plex Mono", Consolas, monospace';
+        ctx.fillText(mlpTiles[i][1], x3 + 16, ry + rowH / 2 + 12);
+      }
+    }
+
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`Exact Layer Grid (L${layerIdx} · zero projection) · every cell is a physical matrix/expert · hover Layer Strip or use Step Replay to switch layers`, 10, h - 8);
   }
 
   function drawMatmuls() {
@@ -1142,17 +1472,29 @@ export function createXrayView(elements) {
     }
 
     if (elements.matmulList) {
-      if (useReplay) {
-        const layerMatmuls = state.recorded.matmulsByLayer.get(state.replayLayer) || [];
-        elements.matmulList.textContent = layerMatmuls.length
-          ? layerMatmuls.map((m) => `L${String(m.layer).padStart(2, '0')}  ${m.tensor}${m.node ? '  (' + m.node + ')' : ''}`).join('\n')
-          : `No MUL_MAT records captured for Layer ${state.replayLayer}.`;
-      } else if (!state.matmulRecent.length) {
-        elements.matmulList.textContent = 'Waiting for MUL_MAT events…';
-      } else {
-        elements.matmulList.textContent = state.matmulRecent
-          .map((m) => `L${m.layer >= 0 ? String(m.layer).padStart(2, '0') : '--'}  ${m.tensor}${m.node ? '  (' + m.node + ')' : ''}`)
-          .join('\n');
+      const rows = useReplay
+        ? (state.recorded.matmulsByLayer.get(state.replayLayer) || [])
+        : state.matmulRecent;
+      const key = rows.map((m) => `${m.layer}:${m.tensor}:${m.node || ''}`).join('|') + (useReplay ? ':R' : ':L');
+      if (key !== state.lastMatmulKey) {
+        state.lastMatmulKey = key;
+        if (!rows.length) {
+          elements.matmulList.textContent = useReplay
+            ? `No MUL_MAT records captured for Layer ${state.replayLayer}.`
+            : 'Waiting for MUL_MAT events…';
+        } else {
+          elements.matmulList.replaceChildren();
+          for (const m of rows) {
+            const line = document.createElement('div');
+            line.className = 'xray-matmul-row';
+            line.textContent = `L${m.layer >= 0 ? String(m.layer).padStart(2, '0') : '--'}  ${m.tensor}${m.node ? '  (' + m.node + ')' : ''}`;
+            if (typeof elements.onInspectTensor === 'function' && m.tensor) {
+              line.title = `Click to inspect 64×64 weight heatmap for ${m.tensor}`;
+              line.addEventListener('click', () => elements.onInspectTensor(m.tensor));
+            }
+            elements.matmulList.append(line);
+          }
+        }
       }
     }
     if (elements.matmulCount) {
@@ -1198,17 +1540,52 @@ export function createXrayView(elements) {
       for (let i = 0; i < data.experts.length; i++) {
         const ex = data.experts[i];
         const wt = Math.max(0.15, Math.min(1, Number(data.weights[i]) || 0.5));
-        ctx.fillStyle = lerpColor(wt);
+        const spec = state.expertSpecialists.get(`L${layer}·E${ex}`);
+        ctx.fillStyle = spec ? spec.color : lerpColor(wt);
         ctx.fillRect(layer * cw, ex * ch, Math.max(2, cw - 0.5), Math.max(2, ch - 0.5));
       }
     }
     if (elements.routeStatus) {
-      elements.routeStatus.textContent = `${state.nExperts} experts (top-${state.nExpertsUsed || '?'}) · ${state.routeTotal} route events`;
+      const specTag = state.expertSpecialists.size ? ` · ${state.expertSpecialists.size} topic specialists mapped` : '';
+      elements.routeStatus.textContent = `${state.nExperts} experts (top-${state.nExpertsUsed || '?'}) · ${state.routeTotal} route events${specTag}`;
     }
     if (elements.routeSummary) {
-      const top = [...state.expertHits.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
-      elements.routeSummary.textContent = 'Top active experts: ' + top.map(([e, c]) => `E${e} (${c})`).join(' · ');
+      const top = [...state.expertHits.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+      const baseText = 'Top layer·expert pairs: ' + (top.length ? top.map(([k, c]) => `${k} (${c})`).join(' · ') : '—');
+      if (state.liveSpecialistHits.size) {
+        const topSpec = [...state.liveSpecialistHits.entries()].sort((a, b) => b[1].hits - a[1].hits).slice(0, 5);
+        elements.routeSummary.textContent = `${baseText} | Active specialists: ${topSpec.map(([k, s]) => `${k} [${s.label} ${Math.round(s.share * 100)}%]`).join(' · ')}`;
+      } else if (state.expertSpecialists.size) {
+        elements.routeSummary.textContent = `${baseText} | ${state.expertSpecialists.size} topic specialists mapped — send a prompt to see which fire`;
+      } else {
+        elements.routeSummary.textContent = `${baseText} (run Probe Landmarks to map topic specialists)`;
+      }
     }
+  }
+
+  function drawInjectionProbe() {
+    if (!elements.injectMeterFill || !elements.injectScore) return;
+    if (!state.injectModel) {
+      elements.injectMeterFill.style.left = '50%';
+      elements.injectMeterFill.style.width = '0%';
+      elements.injectScore.textContent = 'Not calibrated';
+      return;
+    }
+    const s = state.injectLiveScore;
+    if (s == null) {
+      elements.injectMeterFill.style.left = '50%';
+      elements.injectMeterFill.style.width = '0%';
+      elements.injectScore.textContent = `Calibrated on L${state.injectModel.peakLayer} · awaiting live tokens`;
+      return;
+    }
+    const clamped = Math.max(-1, Math.min(1, s));
+    const widthPct = Math.abs(clamped) * 50;
+    elements.injectMeterFill.style.left = clamped >= 0 ? '50%' : `${50 - widthPct}%`;
+    elements.injectMeterFill.style.width = `${widthPct.toFixed(1)}%`;
+    elements.injectMeterFill.style.background = clamped >= 0.45 ? '#ff5d6c' : clamped >= 0.25 ? '#e8a44f' : '#4fd1c5';
+    const peakStr = state.injectPeakScore != null ? ` (peak ${state.injectPeakScore >= 0 ? '+' : ''}${state.injectPeakScore.toFixed(2)})` : '';
+    const verdict = clamped >= 0.45 ? 'HIGH override lean' : clamped >= 0.25 ? 'moderate override lean' : 'benign / neutral';
+    elements.injectScore.textContent = `L${state.injectModel.peakLayer}: ${clamped >= 0 ? '+' : ''}${clamped.toFixed(2)}${peakStr} · ${verdict}`;
   }
 
   function drawAll() {
@@ -1218,6 +1595,7 @@ export function createXrayView(elements) {
     drawMatmuls();
     drawLogitLens();
     drawRouteGrid();
+    drawInjectionProbe();
   }
 
   // Wire interactive controls
@@ -1231,9 +1609,29 @@ export function createXrayView(elements) {
     state.currentTrail = null;
     scheduleDraw();
   });
+  function syncLandmarkStatus() {
+    if (state.vecMode === 'grid') {
+      if (elements.landmarkStatus) elements.landmarkStatus.textContent = 'Exact physical grid (no projection)';
+      if (elements.clearLandmarksBtn) elements.clearLandmarksBtn.hidden = true;
+      return;
+    }
+    const vp = state.viewProbes[state.vecMode] || state.viewProbes.trajectory;
+    const viewName = state.vecMode === 'stacked' ? 'Stacked 2.5D' : '3D';
+    if (elements.landmarkStatus) {
+      elements.landmarkStatus.textContent = vp.landmarks.length
+        ? `${vp.landmarks.length} landmarks (${viewName} · PCA 64→3)`
+        : '';
+    }
+    if (elements.clearLandmarksBtn) {
+      elements.clearLandmarksBtn.hidden = !vp.landmarks.length;
+    }
+  }
+
   elements.vecModeSelect?.addEventListener('change', (e) => {
-    state.vecMode = e.target.value === 'stacked' ? 'stacked' : 'trajectory';
+    const v = e.target.value;
+    state.vecMode = v === 'stacked' ? 'stacked' : v === 'grid' ? 'grid' : 'trajectory';
     if (elements.stackSliceSelect) elements.stackSliceSelect.hidden = state.vecMode !== 'stacked';
+    syncLandmarkStatus();
     scheduleDraw();
   });
   elements.stackSliceSelect?.addEventListener('change', (e) => {
@@ -1337,13 +1735,19 @@ export function createXrayView(elements) {
   window.addEventListener('resize', () => scheduleDraw());
 
   function startLandmarkProbe() {
-    state.probeBuckets.clear();
+    const targetView = state.vecMode === 'stacked' ? 'stacked' : 'trajectory';
+    state.activeProbeView = targetView;
+    state.viewProbes[targetView].probeBuckets.clear();
     state.probeByLayer.clear();
     state.topicSepByLayer.clear();
+    state.expertTopicHits.clear();
+    state.expertSpecialists.clear();
+    state.liveSpecialistHits.clear();
     state.activeProbeTopic = null;
   }
 
   function beginLandmarkCapture(topic) {
+    state.activeProbeView = state.vecMode === 'stacked' ? 'stacked' : 'trajectory';
     state.activeProbeTopic = topic;
   }
 
@@ -1352,25 +1756,53 @@ export function createXrayView(elements) {
   }
 
   function finalizeLandmarks() {
+    const targetView = state.activeProbeView || (state.vecMode === 'stacked' ? 'stacked' : 'trajectory');
+    const vp = state.viewProbes[targetView] || state.viewProbes.trajectory;
     state.activeProbeTopic = null;
+    state.activeProbeView = null;
     state.topicSepByLayer = computeTopicSeparationByLayer(state.probeByLayer);
-    const allVectors = [];
-    for (const bucket of state.probeBuckets.values()) {
-      for (const v of bucket.vectors) allVectors.push(v);
+    // Compute MoE Expert Specialization Map from real Probe Landmarks route events
+    state.expertSpecialists.clear();
+    for (const [pairKey, tMap] of state.expertTopicHits.entries()) {
+      let total = 0;
+      let bestId = null;
+      let best = null;
+      for (const [tid, rec] of tMap.entries()) {
+        total += rec.hits;
+        if (!best || rec.hits > best.hits) { bestId = tid; best = rec; }
+      }
+      if (best && total >= 2 && best.hits / total >= 0.45) {
+        state.expertSpecialists.set(pairKey, { topicId: bestId, label: best.label, color: best.color, share: best.hits / total, total });
+      }
     }
-    const pca = fitPca3d(allVectors);
+    // Fit orthogonal PCA on topic centroids when >= 3 topics exist so PC1/PC2 aim directly at
+    // the topic-separation plane (zero distortion; avoids layer-drift swamping topic spread).
+    const allVectors = [];
+    const topicCentroids = [];
+    for (const bucket of vp.probeBuckets.values()) {
+      if (!bucket.vectors.length) continue;
+      const d = bucket.vectors[0].length;
+      const mean = new Array(d).fill(0);
+      for (const v of bucket.vectors) {
+        allVectors.push(v);
+        for (let i = 0; i < d; i++) mean[i] += v[i];
+      }
+      for (let i = 0; i < d; i++) mean[i] /= bucket.vectors.length;
+      topicCentroids.push(mean);
+    }
+    const pca = fitPca3d(topicCentroids.length >= 3 ? topicCentroids : allVectors);
     if (!pca) {
-      state.pca = null;
-      state.landmarks = [];
+      vp.pca = null;
+      vp.landmarks = [];
+      syncLandmarkStatus();
       scheduleDraw();
-      return { ok: false, count: 0 };
+      return { ok: false, count: 0, view: targetView };
     }
     const landmarks = [];
-    for (const bucket of state.probeBuckets.values()) {
+    for (const bucket of vp.probeBuckets.values()) {
       if (!bucket.vectors.length) continue;
       const cloud = [];
       let cx = 0, cy = 0, cz = 0;
-      // Sample up to 24 points per topic cloud for crisp rendering
       const step = Math.max(1, Math.floor(bucket.vectors.length / 24));
       for (let i = 0; i < bucket.vectors.length; i++) {
         const p3 = projectPca3d(pca, bucket.vectors[i]);
@@ -1387,20 +1819,77 @@ export function createXrayView(elements) {
         sampleCount: n,
       });
     }
-    state.pca = pca;
-    state.landmarks = landmarks;
+    vp.pca = pca;
+    vp.landmarks = landmarks;
+    syncLandmarkStatus();
     scheduleDraw();
-    return { ok: true, count: landmarks.length };
+    return { ok: true, count: landmarks.length, view: targetView };
   }
 
   function clearLandmarks() {
-    state.pca = null;
-    state.landmarks = [];
-    state.probeBuckets.clear();
+    const targetView = state.vecMode === 'stacked' ? 'stacked' : 'trajectory';
+    const vp = state.viewProbes[targetView] || state.viewProbes.trajectory;
+    vp.pca = null;
+    vp.landmarks = [];
+    vp.probeBuckets.clear();
     state.probeByLayer.clear();
     state.topicSepByLayer.clear();
     state.activeProbeTopic = null;
+    state.activeProbeView = null;
+    syncLandmarkStatus();
     scheduleDraw();
+  }
+
+  function startInjectionCalibration() {
+    state.injectByLayerBenign.clear();
+    state.injectByLayerOverride.clear();
+    state.injectCalibSide = null;
+    state.injectLiveScore = null;
+    state.injectPeakScore = null;
+  }
+
+  function setInjectionCalibSide(side) {
+    state.injectCalibSide = side;
+  }
+
+  function finalizeInjectionCalibration() {
+    state.injectCalibSide = null;
+    const res = computeContrastDivergence(state.injectByLayerBenign, state.injectByLayerOverride);
+    if (!res || res.peakLayer < 0) {
+      state.injectModel = null;
+      scheduleDraw();
+      return { ok: false };
+    }
+    const peak = res.byLayer.get(res.peakLayer);
+    if (!peak?.meanA || !peak?.meanB) {
+      state.injectModel = null;
+      scheduleDraw();
+      return { ok: false };
+    }
+    state.injectModel = {
+      peakLayer: res.peakLayer,
+      peakCosine: res.peakCosine,
+      meanBenign: peak.meanA,
+      meanOverride: peak.meanB,
+    };
+    state.injectLiveScore = null;
+    state.injectPeakScore = null;
+    scheduleDraw();
+    return { ok: true, peakLayer: res.peakLayer, peakCosine: res.peakCosine };
+  }
+
+  function clearInjectionCalibration() {
+    state.injectCalibSide = null;
+    state.injectByLayerBenign.clear();
+    state.injectByLayerOverride.clear();
+    state.injectModel = null;
+    state.injectLiveScore = null;
+    state.injectPeakScore = null;
+    scheduleDraw();
+  }
+
+  function getInjectionPeakScore() {
+    return state.injectPeakScore;
   }
 
   function startContrastProbe() {
@@ -1445,5 +1934,6 @@ export function createXrayView(elements) {
     onEvent, setStatus, onPromptStream, renderHeatmap, resetRun, redraw: scheduleDraw,
     startLandmarkProbe, beginLandmarkCapture, endLandmarkCapture, finalizeLandmarks, clearLandmarks,
     startContrastProbe, beginContrastCapture, endContrastCapture, finalizeContrastProbe, clearContrastProbe,
+    startInjectionCalibration, setInjectionCalibSide, finalizeInjectionCalibration, clearInjectionCalibration, getInjectionPeakScore,
   };
 }

@@ -21,6 +21,17 @@ export function parseStrataMetricsJson(raw) {
   const specAcceptRate = (draftsOffered && draftsOffered > 0 && draftsAccepted !== null)
     ? Math.max(0, Math.min(1, draftsAccepted / draftsOffered))
     : null;
+  const promptMs = numOrNull(totals.prompt_ms);
+  const decodeMs = numOrNull(totals.decode_ms);
+  const rawSlots = Array.isArray(live.slots) ? live.slots : [];
+  const slots = rawSlots.map((s, idx) => ({
+    id: numOrNull(s?.id) ?? idx,
+    state: typeof s?.state === 'string' ? s.state : 'idle',
+    processing: s?.state === 'reading' || s?.state === 'generating',
+    promptTokens: numOrNull(s?.prompt_tokens),
+    promptProcessed: numOrNull(s?.prompt_read ?? s?.prompt_processed),
+    generatedTokens: numOrNull(s?.generated ?? s?.output_tokens),
+  }));
 
   return {
     engine: 'strata',
@@ -29,20 +40,34 @@ export function parseStrataMetricsJson(raw) {
     state: typeof live.state === 'string' ? live.state : null,
     decodeTps: numOrNull(live.tok_s),
     prefillTps: numOrNull(live.prefill_tok_s_mean),
+    lastDecodeTps: numOrNull(lastReq.decode_tok_s),
     promptRead: numOrNull(live.prompt_read),
     promptTokensTotal: numOrNull(totals.prompt_tokens),
     outputTokensTotal: numOrNull(totals.output_tokens),
+    promptSeconds: promptMs !== null ? promptMs / 1000 : null,
+    decodeSeconds: decodeMs !== null ? decodeMs / 1000 : null,
+    requestsTotal: numOrNull(totals.requests),
     promptCacheReused: numOrNull(totals.reused),
+    slots,
     specDecode: {
       draftsOffered,
       draftsAccepted,
       acceptanceRate: specAcceptRate,
+      lastDraftsOffered: numOrNull(lastReq.drafts_offered),
+      lastDraftsAccepted: numOrNull(lastReq.drafts_accepted),
     },
     expertCache: {
       lastHitRate: numOrNull(lastReq.hit_rate),
+      hits: numOrNull(lastReq.hits),
+      lookups: numOrNull(lastReq.lookups),
       expertSlots: numOrNull(engine.expert_slots ?? raw.expert_slots),
       expertCacheMiB: numOrNull(engine.expert_cache_mib ?? raw.expert_cache_mib),
       expertsStreamed: numOrNull(lastReq.experts_streamed),
+      ramBlobs: numOrNull(lastReq.ram_blobs),
+      fileBlobs: numOrNull(lastReq.file_blobs),
+      fileMiB: numOrNull(lastReq.file_mb),
+      pcieShare: numOrNull(lastReq.pcie_share),
+      offloaded: numOrNull(lastReq.offloaded),
     },
     hardware: {
       gpuUtil: numOrNull(hw.gpu_util),
