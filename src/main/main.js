@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import { DEFAULT_XRAY_SERVER_EXE, XraySession, findMatchingXrayServers, readGpuP
 import { consentMatches, maskPathSuffix, readKeyFile, stableEngineIdentity } from '../core/keyFile.js';
 import { getEngine, listEngines } from '../../engines/registry.js';
 import { checkLlamaCppUpdate, rebuildLocalLlamaCpp, updateAndRebuildLlamaCpp } from '../../engines/llamacpp-xray/updater.js';
+import { HereticRunner, checkHereticAvailable } from '../core/hereticRunner.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SAFE_MODE = process.argv.includes('--safe-mode');
@@ -18,6 +19,7 @@ const keyConsents = new Map();
 const consentReads = new Set();
 const hub = new Hub({ root: ROOT, safeMode: SAFE_MODE, keyProvider: (keyRef, info, reason) => provideEngineKey(keyRef, info, reason) });
 let xraySession = null;
+let hereticRunner = null;
 let xraySettings = { serverPath: DEFAULT_XRAY_SERVER_EXE };
 let lastXrayStatus = { state: 'stopped', message: 'X-Ray is stopped.', logs: [] };
 let lastXrayVram = { available: false, reason: 'VRAM preflight has not run yet.' };
@@ -198,12 +200,18 @@ app.whenReady().then(async () => {
     onEvent: (event) => send('xray-event', event),
     onPromptStream: (payload) => send('xray-prompt-stream', payload),
   });
+  hereticRunner = new HereticRunner({
+    onTrigger: (row) => hub.recordTrigger(row),
+    onLog: (line, logs) => send('heretic-log', { line, logs }),
+    onStatus: (payload) => send('heretic-status', payload),
+  });
   const window = new BrowserWindow({
     width: 1280, height: 900, minWidth: 980,
     backgroundColor: '#101719', autoHideMenuBar: true,
     webPreferences: { preload: path.join(ROOT, 'src', 'preload', 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false },
   });
   window.on('close', (event) => {
+    if (hereticRunner?.child) void hereticRunner.stop();
     if ((xraySession?.child || xraySession?.keyFile) && !closingWindows.has(window)) {
       event.preventDefault();
       closingWindows.add(window);
@@ -213,6 +221,15 @@ app.whenReady().then(async () => {
   window.on('closed', () => { const index = windows.indexOf(window); if (index >= 0) windows.splice(index, 1); });
   window.on('unresponsive', () => { if (xraySession?.child || xraySession?.keyFile) void xraySession.stop(); });
   window.webContents.on('render-process-gone', () => { if (xraySession?.child || xraySession?.keyFile) void xraySession.stop(); });
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && ['arxiv.org', 'transformer-circuits.pub', 'www.nature.com', 'www.lesswrong.com'].includes(parsed.hostname)) {
+        void shell.openExternal(url);
+      }
+    } catch { /* ignore invalid URLs */ }
+    return { action: 'deny' };
+  });
   windows.push(window);
   ipcMain.handle('iv:invoke', async (_event, name, arg = {}) => {
     switch (name) {
@@ -261,7 +278,9 @@ app.whenReady().then(async () => {
           const inv = await readGguf(chosen.filePaths[0]);
           gguf = {
             name: inv.name,
+            fileName: inv.fileName,
             architecture: inv.architecture,
+            fileType: inv.fileType,
             layerCount: inv.layerCount,
             expertCount: inv.expertCount,
             expertsPerToken: inv.expertsPerToken,
@@ -291,6 +310,15 @@ app.whenReady().then(async () => {
       case 'xray-send-prompt': return xraySession ? await xraySession.sendPrompt(arg.prompt, { maxTokens: arg.maxTokens, autoTokens: arg.autoTokens === true, thinkingEnabled: arg.thinkingEnabled !== false }) : { ok: false, error: 'X-Ray session is unavailable.' };
       case 'xray-cancel-prompt': return xraySession ? xraySession.cancelPrompt() : { ok: true };
       case 'xray-weight-heatmap': return xraySession ? await xraySession.getWeightHeatmap(arg.name, arg.size) : { ok: false, error: 'X-Ray session is unavailable.' };
+      case 'xray-steer': return xraySession ? await xraySession.steer(arg) : { ok: false, error: 'X-Ray session is unavailable.' };
+      case 'heretic-check': return await checkHereticAvailable({ hereticBin: arg.hereticBin, onTrigger: (row) => hub.recordTrigger(row) });
+      case 'heretic-pick-dir': {
+        const chosen = await dialog.showOpenDialog(window, { title: 'Choose folder for Heretic', properties: ['openDirectory', 'createDirectory'] });
+        if (chosen.canceled || !chosen.filePaths[0]) return { ok: false, canceled: true };
+        return { ok: true, path: chosen.filePaths[0] };
+      }
+      case 'heretic-start': return hereticRunner ? hereticRunner.start(arg) : { ok: false, error: 'Heretic runner is unavailable.' };
+      case 'heretic-stop': return hereticRunner ? await hereticRunner.stop() : { ok: true };
       case 'list-engines': return { ok: true, engines: listEngines() };
       case 'engine-build-status': {
         const adapter = getEngine(arg.id || 'llamacpp-xray');

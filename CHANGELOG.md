@@ -2,9 +2,25 @@
 
 All notable changes to **LLM Inference Visualizer (X-Ray)** are documented here.
 
-## [Unreleased] — Stage B Complete & Stage C Foundations
+## [Unreleased] — Stage B, C, D & E Complete
 
-### Stage C (Strata Zero-Patch Telemetry, Offload Configurator, Injection Inspector, Info Popovers, Exact Layer Grid & Visualization Fixes) & M7
+### Stage E — Controlled In-RAM Layer & Activation Steering, Heretic Wrapper & Optional Dependency Installer
+- Added **Stage E1/E2 non-destructive in-RAM steering** (`POST /xray/steer`, loopback-only + Bearer-only) in `xray.h`, `xray.cpp`, `server-context.cpp`, `xrayRuntime.js`, and Live X-Ray: per-layer gain/mute (`0.0×`–`2.0×`), **single-neuron SwiGLU MLP boost/clamp** (`ffn_swiglu-N`, 4-byte in-RAM tap), server-side full-dim Contrast Probe direction capture (`mean_B - mean_A`), live `α` steering slider + layer range, **`STEERING ACTIVE`** safety badge, and one-click **`Reset to Stock`** (`.gguf` files on disk are never modified).
+- Added **Stage E3 Heretic CLI GUI Wrapper** (`src/core/hereticRunner.js` + Live X-Ray card) to check, configure, launch (`shell: false`), and stream output from an optional local `p-e-w/heretic` install.
+- Added `scripts/install-dependencies.ps1` (NVIDIA driver & VC++ Redistributable checks + opt-in `-InstallHeretic` isolated Python venv installer) and bundled it into portable Windows releases (`scripts/package-win.mjs`).
+
+### Stage D — Portable 1-Folder Windows `.exe` Packaging & Release Hygiene
+- Added standard MIT `LICENSE` and `THIRD_PARTY_LICENSES.txt` (`llama.cpp` MIT, Electron, Three.js, NVIDIA CUDA Runtime EULA).
+- Added `resolveDefaultXrayServerExe()` (`src/core/xrayRuntime.js`) to automatically detect bundled `resources\xray\llama-server.exe` via `process.resourcesPath` in packaged builds before falling back to sibling `..\llama.cpp`.
+- Upgraded `scripts/package-win.mjs` (`npm run package:win`) to assemble a clean, un-packed 1-folder portable release (`dist\LLM-Inference-Visualizer-win32-x64\`) bundling `src/`, `engines/`, `xray/`, `resources\xray\` (`llama-server.exe` + `ggml`/`llama` DLLs + CUDA runtime DLLs), licenses, and `SHA256SUMS.txt`.
+- Added `scripts/verify-package.ps1` (required-file check, SHA-256 verification, `--safe-mode` launch smoke test, and Windows Event Viewer ID 1000 crash check).
+
+### Stage C (Strata Telemetry, Offload Configurator, Injection Inspector, Attention Spotlight, Fingerprint Diff, Info Popovers, Exact Layer Grid & How LLMs Work Guide) & M7
+- Added built-in **"How LLMs Work" Guide tab** (`src/renderer/guideData.js`) right next to `Operations`, featuring a **Simplified / Deep-Dive** depth toggle, live **topic & paper search bar**, quick-jump pills, ASCII diagrams, real examples, and **18 research paper citations** (arXiv, Transformer Circuits, Nature Comms Bio, LessWrong) opening safely in the default browser via an allowlisted HTTPS `setWindowOpenHandler`.
+- Expanded **MoE Expert Routing** (`185 px` height + `L0..L(N-1)` ticks) and added interactive hover on both **MoE Expert Routing** and the **16×16 Layer Compute Grid**, displaying exact `Layer · Expert · router weight · Specialist` and syncing the highlighted layer across Live Layer Strip & Layer Compute Grid.
+- Improved Fingerprint export labels to fall back to the `.gguf` filename when `general.name` is generic (`Model`) and added a `ctx ≤ 2048` recommendation to the `Attention Spotlight (-fa off)` toggle.
+- Added **Model & Quantization Fingerprint Diff** (`src/core/fingerprint.js`): captures, exports/imports (`llm-iv-fingerprint/v1`), and compares anonymized numeric-only run profiles (per-layer `norm` drift %, peak drift layer, latency & tok/s deltas — zero prompt/output text).
+- Added opt-in **Attention Spotlight (`XRAY_ATTN_WEIGHTS=1`, `-fa off`)** in `xray.h`, `xray.cpp`, `server-context.cpp`, and Live X-Ray: taps `kq_soft_max-N` on single-token decode (≤2048 KV tokens), averages head weights, emits top-16 attended KV positions (`attn` event), and plots them live with zero cost when disabled.
 - Added 3rd independent view **`Layer Compute Grid (Exact)`** (`src/renderer/xrayView.js`): zero-projection physical layout of any single layer (Residual/Norms → Attention Q/K/V/O or SSM → Dense FFN or `16×16` MoE physical expert grid) synced to live decode, Layer Strip hover, and Step Replay.
 - Upgraded `finalizeLandmarks()` to fit orthogonal PCA on **topic centroids** (when ≥3 topics exist) so `PC1/PC2` aim directly at topic separation without layer-drift squishing, and added crisp dark pill backgrounds behind topic labels in 3D & Stacked 2.5D.
 - Added contextual **`ⓘ` Info Popovers** (`src/renderer/infoHelp.js`) on all 10 major UI panels explaining what each panel displays and what that mechanism does inside the LLM (closes on click-outside or `Esc`).

@@ -69,7 +69,25 @@ struct xray_state {
     std::atomic<uint8_t> capture_mode{static_cast<uint8_t>(xray_capture_mode::off)};
     std::atomic<bool> matmul_enabled{false};
     std::atomic<bool> attn_residual_enabled{false};
+    std::atomic<bool> attn_weights_enabled{false};
     std::atomic<bool> lens_enabled{false};
+    std::vector<float> attn_host_buf;
+
+    // Stage E: Non-destructive in-RAM layer gain/mute, single-neuron clamp & full-dim activation steering.
+    std::atomic<bool> steer_active{false};
+    std::atomic<bool> steer_neurons_active{false};
+    std::atomic<int32_t> steer_record_mode{0}; // 0=none, 1=A, 2=B
+    std::mutex steer_mutex;
+    std::unordered_map<int32_t, float> steer_gains;
+    std::unordered_map<int32_t, std::vector<std::pair<int32_t, float>>> steer_neurons;
+    std::unordered_map<int32_t, std::vector<double>> steer_sum_a;
+    std::unordered_map<int32_t, int32_t> steer_cnt_a;
+    std::unordered_map<int32_t, std::vector<double>> steer_sum_b;
+    std::unordered_map<int32_t, int32_t> steer_cnt_b;
+    std::unordered_map<int32_t, std::vector<float>> steer_dirs;
+    float steer_alpha = 0.0f;
+    int32_t steer_layer_min = 0;
+    int32_t steer_layer_max = 999;
     std::mutex event_wait_mutex;
     std::condition_variable event_cv;
 
@@ -478,6 +496,7 @@ void xray_initialize() {
     // Performance-pass opt-in flags for Full mode (default off so Full runs much faster unless needed).
     state.matmul_enabled.store(mode == xray_capture_mode::full && env_flag_enabled("XRAY_MATMUL", false), std::memory_order_release);
     state.attn_residual_enabled.store(mode == xray_capture_mode::full && env_flag_enabled("XRAY_ATTN_RESIDUAL", false), std::memory_order_release);
+    state.attn_weights_enabled.store(mode != xray_capture_mode::off && env_flag_enabled("XRAY_ATTN_WEIGHTS", false), std::memory_order_release);
     state.lens_enabled.store(mode == xray_capture_mode::full && env_flag_enabled("XRAY_LENS", false), std::memory_order_release);
 
     if (!env_flag_enabled("XRAY_DUMP_NAMES")) {
@@ -584,6 +603,18 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
             }
         }
 
+        // Opt-in Attention Spotlight: tap kq_soft_max-N when --flash-attn off (capped at 2048 KV positions).
+        if (state.attn_weights_enabled.load(std::memory_order_acquire) &&
+            tensor->type == GGML_TYPE_F32 &&
+            tensor->ne[1] == 1 && tensor->ne[3] == 1 &&
+            tensor->ne[0] > 0 && tensor->ne[0] <= 2048 &&
+            tensor->ne[2] > 0 && tensor->ne[2] <= 256) {
+            int32_t attn_layer = -1;
+            if (parse_layer_suffix(tensor->name, "kq_soft_max-", attn_layer)) {
+                return true;
+            }
+        }
+
         if (!is_single_token_f32_vector(tensor)) {
             return false;
         }
@@ -598,6 +629,11 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
         }
         if (state.attn_residual_enabled.load(std::memory_order_acquire) &&
             parse_layer_suffix(tensor->name, "attn_residual-", layer_idx)) {
+            return true;
+        }
+        if (state.steer_neurons_active.load(std::memory_order_acquire) &&
+            (parse_layer_suffix(tensor->name, "ffn_swiglu-", layer_idx) ||
+             parse_layer_suffix(tensor->name, "ffn_gate_par-", layer_idx))) {
             return true;
         }
         return false;
@@ -644,11 +680,92 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
         }
     }
 
+    // Opt-in Attention Spotlight: average head weights on kq_soft_max-N and emit top-16 KV positions.
+    if (state.attn_weights_enabled.load(std::memory_order_acquire) &&
+        tensor->type == GGML_TYPE_F32 &&
+        tensor->ne[1] == 1 && tensor->ne[3] == 1 &&
+        tensor->ne[0] > 0 && tensor->ne[0] <= 2048 &&
+        tensor->ne[2] > 0 && tensor->ne[2] <= 256) {
+        int32_t attn_layer = -1;
+        if (parse_layer_suffix(tensor->name, "kq_soft_max-", attn_layer)) {
+            const int64_t n_kv = tensor->ne[0];
+            const int64_t n_head = tensor->ne[2];
+            const size_t total = static_cast<size_t>(n_kv * n_head);
+            state.attn_host_buf.resize(total);
+            ggml_backend_tensor_get(tensor, state.attn_host_buf.data(), 0, total * sizeof(float));
+
+            std::array<std::pair<float, int32_t>, XRAY_ATTN_TOP_K> best;
+            for (auto & b : best) {
+                b = { -1.0f, -1 };
+            }
+            const float inv_heads = 1.0f / static_cast<float>(n_head);
+            for (int64_t k = 0; k < n_kv; ++k) {
+                float sum = 0.0f;
+                for (int64_t h = 0; h < n_head; ++h) {
+                    const float v = state.attn_host_buf[static_cast<size_t>(h * n_kv + k)];
+                    if (std::isfinite(v) && v > 0.0f) {
+                        sum += v;
+                    }
+                }
+                const float avg = sum * inv_heads;
+                if (avg > best[XRAY_ATTN_TOP_K - 1].first) {
+                    best[XRAY_ATTN_TOP_K - 1] = { avg, static_cast<int32_t>(k) };
+                    for (int j = XRAY_ATTN_TOP_K - 1; j > 0 && best[j].first > best[j - 1].first; --j) {
+                        std::swap(best[j], best[j - 1]);
+                    }
+                }
+            }
+            auto aev = make_event(xray_event_type::attn, state.step.run_id, state.step.slot_id);
+            aev.token_index = state.step.token_index;
+            aev.layer_index = attn_layer;
+            aev.attn_kv_len = static_cast<int32_t>(n_kv);
+            aev.attn_count = 0;
+            for (int j = 0; j < XRAY_ATTN_TOP_K; ++j) {
+                if (best[j].second < 0 || best[j].first <= 0.0f) {
+                    continue;
+                }
+                aev.attn_pos[aev.attn_count] = best[j].second;
+                aev.attn_weights[aev.attn_count] = best[j].first;
+                aev.attn_count++;
+            }
+            if (aev.attn_count > 0) {
+                enqueue_event(aev);
+            }
+            return true;
+        }
+    }
+
     if (!is_single_token_f32_vector(tensor)) {
         return true;
     }
 
     int32_t layer_idx = -1;
+    // Stage E: Single-neuron MLP boost/clamp on intermediate SwiGLU activation (4 bytes per neuron).
+    if (state.steer_neurons_active.load(std::memory_order_acquire) &&
+        (parse_layer_suffix(tensor->name, "ffn_swiglu-", layer_idx) ||
+         parse_layer_suffix(tensor->name, "ffn_gate_par-", layer_idx))) {
+        std::vector<std::pair<int32_t, float>> targets;
+        {
+            std::lock_guard<std::mutex> lock(state.steer_mutex);
+            auto it = state.steer_neurons.find(layer_idx);
+            if (it != state.steer_neurons.end()) {
+                targets = it->second;
+            }
+        }
+        for (const auto & item : targets) {
+            const int32_t idx = item.first;
+            const float delta = item.second;
+            if (idx >= 0 && static_cast<int64_t>(idx) < tensor->ne[0]) {
+                float val = 0.0f;
+                const size_t byte_off = static_cast<size_t>(idx) * sizeof(float);
+                ggml_backend_tensor_get(tensor, &val, byte_off, sizeof(float));
+                val += delta;
+                ggml_backend_tensor_set(tensor, &val, byte_off, sizeof(float));
+            }
+        }
+        return true;
+    }
+
     const char * kind = nullptr;
     bool is_l_out = false;
     if (parse_layer_suffix(tensor->name, "l_out-", layer_idx)) {
@@ -669,6 +786,60 @@ bool xray_eval_callback(struct ggml_tensor * tensor, bool ask, void * user_data)
         state.host_buf.resize(n);
     }
     ggml_backend_tensor_get(tensor, state.host_buf.data(), 0, n * sizeof(float));
+
+    // Stage E: Record full-dim Contrast Probe vectors or apply non-destructive in-RAM gain/steering.
+    if (is_l_out && layer_idx >= 0) {
+        const int32_t rec_mode = state.steer_record_mode.load(std::memory_order_acquire);
+        if (rec_mode == 1 || rec_mode == 2) {
+            std::lock_guard<std::mutex> lock(state.steer_mutex);
+            auto & sums = (rec_mode == 1) ? state.steer_sum_a : state.steer_sum_b;
+            auto & cnts = (rec_mode == 1) ? state.steer_cnt_a : state.steer_cnt_b;
+            auto & acc = sums[layer_idx];
+            if (acc.size() != n) {
+                acc.assign(n, 0.0);
+                cnts[layer_idx] = 0;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                acc[i] += static_cast<double>(state.host_buf[i]);
+            }
+            cnts[layer_idx] += 1;
+        }
+        if (state.steer_active.load(std::memory_order_acquire)) {
+            bool modified = false;
+            {
+                std::lock_guard<std::mutex> lock(state.steer_mutex);
+                float gain = 1.0f;
+                auto git = state.steer_gains.find(layer_idx);
+                if (git != state.steer_gains.end()) {
+                    gain = git->second;
+                }
+                const float alpha = (layer_idx >= state.steer_layer_min && layer_idx <= state.steer_layer_max) ? state.steer_alpha : 0.0f;
+                const std::vector<float> * dir = nullptr;
+                if (std::fabs(alpha) > 1e-6f) {
+                    auto dit = state.steer_dirs.find(layer_idx);
+                    if (dit != state.steer_dirs.end() && dit->second.size() == n) {
+                        dir = &dit->second;
+                    }
+                }
+                if (std::fabs(gain - 1.0f) > 1e-5f || dir != nullptr) {
+                    if (dir != nullptr) {
+                        const float * dv = dir->data();
+                        for (size_t i = 0; i < n; ++i) {
+                            state.host_buf[i] = state.host_buf[i] * gain + alpha * dv[i];
+                        }
+                    } else {
+                        for (size_t i = 0; i < n; ++i) {
+                            state.host_buf[i] *= gain;
+                        }
+                    }
+                    modified = true;
+                }
+            }
+            if (modified) {
+                ggml_backend_tensor_set(tensor, state.host_buf.data(), 0, n * sizeof(float));
+            }
+        }
+    }
 
     double sum = 0.0;
     double sum_sq = 0.0;
@@ -939,6 +1110,10 @@ bool xray_attn_residual_enabled() {
     return state.attn_residual_enabled.load(std::memory_order_acquire);
 }
 
+bool xray_attn_weights_enabled() {
+    return state.attn_weights_enabled.load(std::memory_order_acquire);
+}
+
 bool xray_lens_enabled() {
     return state.lens_enabled.load(std::memory_order_acquire);
 }
@@ -1059,6 +1234,132 @@ void xray_event_stop(int32_t run_id, int32_t slot_id, int32_t generated_tokens, 
         std::strncpy(event.stop_reason, reason, sizeof(event.stop_reason) - 1);
     }
     enqueue_event(event);
+}
+
+namespace {
+xray_steer_status build_steer_status_locked() {
+    xray_steer_status st{};
+    st.alpha = state.steer_alpha;
+    st.layer_min = state.steer_layer_min;
+    st.layer_max = state.steer_layer_max;
+    st.vector_layers = static_cast<int32_t>(state.steer_dirs.size());
+    st.gain_overrides = static_cast<int32_t>(state.steer_gains.size());
+    int32_t n_count = 0;
+    for (const auto & kv : state.steer_neurons) {
+        n_count += static_cast<int32_t>(kv.second.size());
+    }
+    st.neuron_overrides = n_count;
+    const int32_t rm = state.steer_record_mode.load(std::memory_order_acquire);
+    st.record_side = rm == 1 ? "A" : rm == 2 ? "B" : "none";
+    const bool has_steer = (!state.steer_dirs.empty() && std::fabs(state.steer_alpha) > 1e-5f);
+    st.active = !state.steer_gains.empty() || n_count > 0 || has_steer;
+    state.steer_neurons_active.store(n_count > 0, std::memory_order_release);
+    state.steer_active.store(st.active, std::memory_order_release);
+    return st;
+}
+} // namespace
+
+xray_steer_status xray_steer_get_status() {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    return build_steer_status_locked();
+}
+
+xray_steer_status xray_steer_set_gain(int32_t layer, float gain) {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    if (layer < 0) {
+        state.steer_gains.clear();
+    } else {
+        const float clamped = std::max(0.0f, std::min(2.0f, gain));
+        if (std::fabs(clamped - 1.0f) <= 1e-4f) {
+            state.steer_gains.erase(layer);
+        } else {
+            state.steer_gains[layer] = clamped;
+        }
+    }
+    return build_steer_status_locked();
+}
+
+xray_steer_status xray_steer_set_neuron(int32_t layer, int32_t neuron, float delta) {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    if (layer < 0) {
+        state.steer_neurons.clear();
+    } else if (neuron >= 0) {
+        const float clamped = std::max(-10.0f, std::min(10.0f, delta));
+        auto & vec = state.steer_neurons[layer];
+        vec.erase(std::remove_if(vec.begin(), vec.end(), [neuron](const auto & p) { return p.first == neuron; }), vec.end());
+        if (std::fabs(clamped) > 1e-5f) {
+            vec.push_back({ neuron, clamped });
+        }
+        if (vec.empty()) {
+            state.steer_neurons.erase(layer);
+        }
+    }
+    return build_steer_status_locked();
+}
+
+xray_steer_status xray_steer_set_alpha(float alpha, int32_t layer_min, int32_t layer_max) {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    state.steer_alpha = std::max(-3.0f, std::min(3.0f, alpha));
+    state.steer_layer_min = std::max(0, layer_min);
+    state.steer_layer_max = std::max(state.steer_layer_min, layer_max);
+    return build_steer_status_locked();
+}
+
+xray_steer_status xray_steer_set_record(const std::string & side) {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    if (side == "A") {
+        state.steer_sum_a.clear();
+        state.steer_cnt_a.clear();
+        state.steer_record_mode.store(1, std::memory_order_release);
+    } else if (side == "B") {
+        state.steer_sum_b.clear();
+        state.steer_cnt_b.clear();
+        state.steer_record_mode.store(2, std::memory_order_release);
+    } else if (side == "finalize") {
+        state.steer_record_mode.store(0, std::memory_order_release);
+        state.steer_dirs.clear();
+        for (const auto & kv : state.steer_sum_a) {
+            const int32_t l = kv.first;
+            auto bit = state.steer_sum_b.find(l);
+            if (bit == state.steer_sum_b.end()) continue;
+            const int32_t ca = state.steer_cnt_a[l];
+            const int32_t cb = state.steer_cnt_b[l];
+            if (ca <= 0 || cb <= 0 || kv.second.size() != bit->second.size()) continue;
+            const size_t dim = kv.second.size();
+            std::vector<float> diff(dim);
+            for (size_t i = 0; i < dim; ++i) {
+                diff[i] = static_cast<float>((bit->second[i] / static_cast<double>(cb)) - (kv.second[i] / static_cast<double>(ca)));
+            }
+            state.steer_dirs.emplace(l, std::move(diff));
+        }
+    } else if (side == "clear") {
+        state.steer_record_mode.store(0, std::memory_order_release);
+        state.steer_sum_a.clear();
+        state.steer_cnt_a.clear();
+        state.steer_sum_b.clear();
+        state.steer_cnt_b.clear();
+        state.steer_dirs.clear();
+        state.steer_alpha = 0.0f;
+    } else {
+        state.steer_record_mode.store(0, std::memory_order_release);
+    }
+    return build_steer_status_locked();
+}
+
+xray_steer_status xray_steer_reset_all() {
+    std::lock_guard<std::mutex> lock(state.steer_mutex);
+    state.steer_record_mode.store(0, std::memory_order_release);
+    state.steer_gains.clear();
+    state.steer_neurons.clear();
+    state.steer_sum_a.clear();
+    state.steer_cnt_a.clear();
+    state.steer_sum_b.clear();
+    state.steer_cnt_b.clear();
+    state.steer_dirs.clear();
+    state.steer_alpha = 0.0f;
+    state.steer_layer_min = 0;
+    state.steer_layer_max = 999;
+    return build_steer_status_locked();
 }
 
 namespace {

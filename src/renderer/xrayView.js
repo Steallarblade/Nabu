@@ -4,6 +4,7 @@
 
 import { computeContrastDivergence, computeTopicSeparationByLayer, fitPca3d, projectPca3d } from '../core/pca.js';
 import { scoreInjectionDirection } from '../core/injectionScan.js';
+import { buildRunFingerprint } from '../core/fingerprint.js';
 
 const TARGET_FRAME_MS = 1000 / 30;
 const MAX_TRAIL_TOKENS = 6;
@@ -154,7 +155,13 @@ export function createXrayView(elements) {
     lastMatmul: null,
     matmulEnabled: false,
     attnResidualEnabled: false,
+    attnWeightsEnabled: false,
     lensEnabled: false,
+    // Attention Spotlight (opt-in kq_soft_max-N with -fa off): Map<layer, { kvLen, positions, weights }>
+    attnByLayer: new Map(),
+    attnTotal: 0,
+    // Model & Quantization Fingerprint Diff (numeric-only comparison)
+    fpDiff: null,
     // Logit Lens latest guesses per sampled layer: Map<layer, { tokenIdx, top: [{token, id, p}] }>
     lensByLayer: new Map(),
     // MoE Routing (M7): Map<layer, { experts: number[], weights: number[] }>, plus running hit counts & topic specialists
@@ -166,6 +173,9 @@ export function createXrayView(elements) {
     expertTopicHits: new Map(),   // Map<"L12·E42", Map<topicId, { label, color, hits }>>
     expertSpecialists: new Map(), // Map<"L12·E42", { topicId, label, color, share, total }>
     liveSpecialistHits: new Map(),// Map<"L12·E42", { label, color, share, hits }>
+    hoverRoute: null,             // { layer, expert }
+    hoverGridExpert: -1,
+    lastGridBox: null,            // { x, y, w, h, cols, rows, nExperts, layerIdx }
     lastMatmulKey: '',
     // Speculative decoding rounds (Stage C spec_round events)
     specRounds: 0,
@@ -220,6 +230,8 @@ export function createXrayView(elements) {
     state.expertHits.clear();
     state.liveSpecialistHits.clear();
     state.routeTotal = 0;
+    state.attnByLayer.clear();
+    state.attnTotal = 0;
     state.specRounds = 0;
     state.specDrafted = 0;
     state.specAccepted = 0;
@@ -323,6 +335,7 @@ export function createXrayView(elements) {
       if (event.capture) state.capture = event.capture;
       if (typeof event.matmul_enabled === 'boolean') state.matmulEnabled = event.matmul_enabled;
       if (typeof event.attn_residual_enabled === 'boolean') state.attnResidualEnabled = event.attn_residual_enabled;
+      if (typeof event.attn_weights_enabled === 'boolean') state.attnWeightsEnabled = event.attn_weights_enabled;
       if (typeof event.lens_enabled === 'boolean') state.lensEnabled = event.lens_enabled;
       scheduleDraw();
       return;
@@ -520,6 +533,18 @@ export function createXrayView(elements) {
             }
           }
         }
+      }
+      scheduleDraw();
+      return;
+    }
+    if (event.type === 'attn') {
+      if (Number.isFinite(event.layer) && Array.isArray(event.positions) && event.positions.length) {
+        state.attnTotal++;
+        state.attnByLayer.set(event.layer, {
+          kvLen: Number.isFinite(event.kv_len) ? event.kv_len : 0,
+          positions: event.positions,
+          weights: event.weights || [],
+        });
       }
       scheduleDraw();
       return;
@@ -1381,6 +1406,7 @@ export function createXrayView(elements) {
       const gH = Math.max(20, innerH - 30);
       const cw = gW / cols;
       const ch = gH / rows;
+      state.lastGridBox = { x: gX, y: gY, w: gW, h: gH, cols, rows, nExperts, layerIdx };
       const activeMap = new Map();
       if (route) {
         for (let i = 0; i < route.experts.length; i++) {
@@ -1407,8 +1433,15 @@ export function createXrayView(elements) {
             ctx.globalAlpha = 1;
           }
         }
+        if (e === state.hoverGridExpert) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(ex + 0.5, ey + 0.5, Math.max(2, cw - 1), Math.max(2, ch - 1));
+          ctx.lineWidth = 1;
+        }
       }
     } else {
+      state.lastGridBox = null;
       drawBox(x3, topY, col3W, innerH, `3. DENSE FFN / MLP MATRICES (L${layerIdx})`);
       const mlpTiles = [
         ['ffn_gate.weight', 'SwiGLU Gate projection'],
@@ -1432,7 +1465,17 @@ export function createXrayView(elements) {
     ctx.fillStyle = '#6f7a80';
     ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
     ctx.textAlign = 'left';
-    ctx.fillText(`Exact Layer Grid (L${layerIdx} · zero projection) · every cell is a physical matrix/expert · hover Layer Strip or use Step Replay to switch layers`, 10, h - 8);
+    if (isMoe && state.hoverGridExpert >= 0 && state.hoverGridExpert < nExperts) {
+      const exIdx = state.hoverGridExpert;
+      const rPos = route ? route.experts.indexOf(exIdx) : -1;
+      const wtTxt = rPos >= 0 ? `ACTIVE (weight ${(Number(route.weights[rPos]) || 0).toFixed(3)})` : 'idle this token';
+      const spec = state.expertSpecialists.get(`L${layerIdx}·E${exIdx}`);
+      const specTxt = spec ? ` · Specialist: ${spec.label} (${Math.round(spec.share * 100)}%)` : '';
+      ctx.fillStyle = '#cfd8de';
+      ctx.fillText(`L${layerIdx} · Expert E${exIdx} · ${wtTxt}${specTxt}`, 10, h - 8);
+    } else {
+      ctx.fillText(`Exact Layer Grid (L${layerIdx} · zero projection) · hover experts to inspect · hover Layer Strip or MoE grid to switch layers`, 10, h - 8);
+    }
   }
 
   function drawMatmuls() {
@@ -1534,15 +1577,59 @@ export function createXrayView(elements) {
 
     const layers = Math.max(state.nLayers, 1);
     const experts = Math.max(state.nExperts, 1);
+    const padB = 18;
+    const plotH = Math.max(20, h - padB);
     const cw = w / layers;
-    const ch = h / experts;
+    const ch = plotH / experts;
+
+    // Subtle highlight column for hovered/active layer
+    const hlLayer = state.hoverRoute ? state.hoverRoute.layer : (state.hoverLayer >= 0 ? state.hoverLayer : -1);
+    if (hlLayer >= 0 && hlLayer < layers) {
+      ctx.fillStyle = 'rgba(79, 176, 232, 0.14)';
+      ctx.fillRect(hlLayer * cw, 0, Math.max(2, cw), plotH);
+      ctx.strokeStyle = 'rgba(79, 176, 232, 0.55)';
+      ctx.strokeRect(hlLayer * cw + 0.5, 0.5, Math.max(2, cw - 1), plotH - 1);
+    }
+    if (state.hoverRoute && state.hoverRoute.expert >= 0 && state.hoverRoute.expert < experts) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.fillRect(0, state.hoverRoute.expert * ch, w, Math.max(2, ch));
+    }
+
     for (const [layer, data] of state.routeByLayer.entries()) {
       for (let i = 0; i < data.experts.length; i++) {
         const ex = data.experts[i];
         const wt = Math.max(0.15, Math.min(1, Number(data.weights[i]) || 0.5));
         const spec = state.expertSpecialists.get(`L${layer}·E${ex}`);
-        ctx.fillStyle = spec ? spec.color : lerpColor(wt);
+        const isHl = state.hoverRoute && state.hoverRoute.layer === layer && state.hoverRoute.expert === ex;
+        ctx.fillStyle = isHl ? '#ffffff' : (spec ? spec.color : lerpColor(wt));
         ctx.fillRect(layer * cw, ex * ch, Math.max(2, cw - 0.5), Math.max(2, ch - 0.5));
+      }
+    }
+
+    // Layer axis ticks along bottom
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '9px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'center';
+    const stepL = layers > 48 ? 8 : layers > 20 ? 4 : 2;
+    for (let l = 0; l < layers; l++) {
+      if (l === 0 || l === layers - 1 || l % stepL === 0 || l === hlLayer) {
+        ctx.fillStyle = l === hlLayer ? '#ffffff' : '#6f7a80';
+        ctx.fillText(`L${l}`, l * cw + cw / 2, h - 5);
+      }
+    }
+
+    if (elements.routeHover) {
+      if (state.hoverRoute) {
+        const { layer, expert } = state.hoverRoute;
+        const data = state.routeByLayer.get(layer);
+        const rIdx = data ? data.experts.indexOf(expert) : -1;
+        const wtStr = rIdx >= 0 ? `ACTIVE (weight ${(Number(data.weights[rIdx]) || 0).toFixed(3)})` : 'idle this token';
+        const activeList = data?.experts?.length ? ` · L${layer} active: ${data.experts.slice(0, 8).map((e) => `E${e}`).join(', ')}` : '';
+        const spec = state.expertSpecialists.get(`L${layer}·E${expert}`);
+        const specStr = spec ? ` · Specialist: ${spec.label} (${Math.round(spec.share * 100)}%)` : '';
+        elements.routeHover.textContent = `Layer L${layer} · Expert E${expert} · ${wtStr}${specStr}${activeList}`;
+      } else {
+        elements.routeHover.textContent = 'Hover any cell to inspect exact Layer, Expert ID, router weight, and sync Layer Strip.';
       }
     }
     if (elements.routeStatus) {
@@ -1588,6 +1675,110 @@ export function createXrayView(elements) {
     elements.injectScore.textContent = `L${state.injectModel.peakLayer}: ${clamped >= 0 ? '+' : ''}${clamped.toFixed(2)}${peakStr} · ${verdict}`;
   }
 
+  function drawAttentionSpotlight() {
+    if (!elements.attnCanvas) return;
+    const info = resizeCanvas(elements.attnCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    if (!state.attnByLayer.size) {
+      drawCenteredNote(
+        ctx, w, h,
+        state.attnWeightsEnabled ? 'Waiting for kq_soft_max attention events…' : 'Attention Spotlight is off.',
+        state.attnWeightsEnabled ? 'Send a short prompt (≤ 2048 tokens) to inspect attended positions.' : 'Check "Attention Spotlight (-fa off)" before launching X-Ray.'
+      );
+      if (elements.attnStatus) elements.attnStatus.textContent = state.attnWeightsEnabled ? 'Enabled (-fa off) · waiting' : 'Off (enable -fa off before launch)';
+      if (elements.attnSummary) elements.attnSummary.textContent = state.attnWeightsEnabled ? 'Awaiting full-attention kq_soft_max events…' : 'Enable "Attention Spotlight (-fa off)" before launch to see which earlier prompt positions pull attention.';
+      return;
+    }
+
+    const keys = [...state.attnByLayer.keys()].sort((a, b) => a - b);
+    const chosenLayer = (state.replayActive && state.attnByLayer.has(state.replayLayer))
+      ? state.replayLayer
+      : (state.hoverLayer >= 0 && state.attnByLayer.has(state.hoverLayer))
+        ? state.hoverLayer
+        : keys[keys.length - 1];
+    const data = state.attnByLayer.get(chosenLayer);
+    const kvLen = Math.max(1, data.kvLen || (Math.max(...data.positions, 0) + 1));
+    const padL = 10, padR = 10, padT = 10, padB = 20;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    const maxW = Math.max(0.01, ...data.weights);
+
+    // Draw subtle baseline across full KV length
+    ctx.strokeStyle = '#1e2c33';
+    ctx.beginPath(); ctx.moveTo(padL, padT + plotH); ctx.lineTo(padL + plotW, padT + plotH); ctx.stroke();
+
+    const barW = Math.max(3, Math.min(18, plotW / Math.min(kvLen, 80)));
+    for (let i = 0; i < data.positions.length; i++) {
+      const pos = data.positions[i];
+      const wt = Number(data.weights[i]) || 0;
+      const x = padL + (pos / Math.max(1, kvLen - 1)) * (plotW - barW);
+      const bh = Math.max(2, (wt / maxW) * plotH);
+      ctx.fillStyle = i === 0 ? '#ff9f68' : lerpColor(Math.min(1, wt / maxW));
+      ctx.fillRect(x, padT + plotH - bh, barW, bh);
+    }
+
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '9px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('pos #0 (start)', padL, h - 5);
+    ctx.textAlign = 'right';
+    ctx.fillText(`pos #${kvLen - 1} (latest)`, w - padR, h - 5);
+
+    if (elements.attnStatus) {
+      elements.attnStatus.textContent = `Layer ${chosenLayer} · ${kvLen} KV tokens · ${state.attnTotal} events`;
+    }
+    if (elements.attnSummary) {
+      const topStr = data.positions.slice(0, 6).map((p, i) => `pos #${p} (${((data.weights[i] || 0) * 100).toFixed(1)}%)`).join(' · ');
+      elements.attnSummary.textContent = `Top attended KV positions in L${chosenLayer}: ${topStr}`;
+    }
+  }
+
+  function drawFingerprintDiff() {
+    if (!elements.fpCanvas) return;
+    const info = resizeCanvas(elements.fpCanvas);
+    if (!info) return;
+    const { ctx, w, h } = info;
+    ctx.fillStyle = '#0d1113';
+    ctx.fillRect(0, 0, w, h);
+
+    const diff = state.fpDiff;
+    if (!diff || !diff.perLayer?.length) {
+      drawCenteredNote(ctx, w, h, 'No fingerprint comparison yet.', 'Capture Baseline A, run/switch model or quant, then click Compare Current vs A.');
+      return;
+    }
+
+    const rows = diff.perLayer;
+    const padL = 10, padR = 10, padT = 8, padB = 18;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    const midY = padT + plotH * 0.5;
+    let maxPct = 1;
+    for (const r of rows) {
+      if (Number.isFinite(r.normPct)) maxPct = Math.max(maxPct, Math.abs(r.normPct));
+    }
+    ctx.strokeStyle = '#25353e';
+    ctx.beginPath(); ctx.moveTo(padL, midY); ctx.lineTo(padL + plotW, midY); ctx.stroke();
+
+    const step = plotW / Math.max(1, rows.length);
+    const bw = Math.max(2, step - 1.5);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!Number.isFinite(r.normPct)) continue;
+      const x = padL + i * step;
+      const bh = Math.max(1.5, (Math.abs(r.normPct) / maxPct) * (plotH * 0.45));
+      ctx.fillStyle = r.layer === diff.peakDriftLayer ? '#ff5d6c' : (r.normPct >= 0 ? '#e8a44f' : '#4fb0e8');
+      ctx.fillRect(x, r.normPct >= 0 ? midY - bh : midY, bw, bh);
+    }
+    ctx.fillStyle = '#6f7a80';
+    ctx.font = '9px "IBM Plex Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`L0..L${rows[rows.length - 1].layer} · ±${maxPct.toFixed(1)}% max norm drift (red = peak L${diff.peakDriftLayer})`, padL, h - 4);
+  }
+
   function drawAll() {
     drawHeader();
     drawLayerStrip();
@@ -1596,6 +1787,8 @@ export function createXrayView(elements) {
     drawLogitLens();
     drawRouteGrid();
     drawInjectionProbe();
+    drawAttentionSpotlight();
+    drawFingerprintDiff();
   }
 
   // Wire interactive controls
@@ -1637,6 +1830,58 @@ export function createXrayView(elements) {
   elements.stackSliceSelect?.addEventListener('change', (e) => {
     state.stackSlice = e.target.value === 'focus' ? 'focus' : 'all';
     scheduleDraw();
+  });
+
+  // Hover on MoE Expert Routing grid (highlights exact Layer + Expert & syncs Layer Strip)
+  elements.routeCanvas?.addEventListener('mousemove', (e) => {
+    if (state.nExperts <= 0 || state.routeByLayer.size === 0) return;
+    const rect = elements.routeCanvas.getBoundingClientRect();
+    const layers = Math.max(state.nLayers, 1);
+    const experts = Math.max(state.nExperts, 1);
+    const plotH = Math.max(20, rect.height - 18);
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (y < 0 || y > plotH) return;
+    const layer = Math.max(0, Math.min(layers - 1, Math.floor((x / Math.max(1, rect.width)) * layers)));
+    const expert = Math.max(0, Math.min(experts - 1, Math.floor((y / plotH) * experts)));
+    if (!state.hoverRoute || state.hoverRoute.layer !== layer || state.hoverRoute.expert !== expert) {
+      state.hoverRoute = { layer, expert };
+      state.hoverLayer = layer;
+      scheduleDraw();
+    }
+  });
+  elements.routeCanvas?.addEventListener('mouseleave', () => {
+    if (state.hoverRoute) {
+      state.hoverRoute = null;
+      state.hoverLayer = -1;
+      scheduleDraw();
+    }
+  });
+
+  // Hover on 16x16 MoE Expert Grid inside Layer Compute Grid (Exact)
+  elements.vecCanvas?.addEventListener('mousemove', (e) => {
+    if (state.vecMode !== 'grid' || !state.lastGridBox) return;
+    const rect = elements.vecCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const b = state.lastGridBox;
+    let next = -1;
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+      const c = Math.floor(((x - b.x) / b.w) * b.cols);
+      const r = Math.floor(((y - b.y) / b.h) * b.rows);
+      const idx = r * b.cols + c;
+      if (idx >= 0 && idx < b.nExperts) next = idx;
+    }
+    if (next !== state.hoverGridExpert) {
+      state.hoverGridExpert = next;
+      scheduleDraw();
+    }
+  });
+  elements.vecCanvas?.addEventListener('mouseleave', () => {
+    if (state.hoverGridExpert !== -1) {
+      state.hoverGridExpert = -1;
+      scheduleDraw();
+    }
   });
 
   // Hover on layer strip
@@ -1930,10 +2175,30 @@ export function createXrayView(elements) {
     scheduleDraw();
   }
 
+  function getFingerprintSnapshot(meta = {}) {
+    return buildRunFingerprint({
+      ...meta,
+      nLayers: state.nLayers,
+      hiddenSize: state.hiddenSize,
+      nExperts: state.nExperts,
+      nExpertsUsed: state.nExpertsUsed,
+      captureMode: state.capture,
+      tps: state.tps,
+      layers: state.layersLOut,
+      topicSepByLayer: state.topicSepByLayer,
+    });
+  }
+
+  function setFingerprintDiff(diff) {
+    state.fpDiff = diff || null;
+    scheduleDraw();
+  }
+
   return {
     onEvent, setStatus, onPromptStream, renderHeatmap, resetRun, redraw: scheduleDraw,
     startLandmarkProbe, beginLandmarkCapture, endLandmarkCapture, finalizeLandmarks, clearLandmarks,
     startContrastProbe, beginContrastCapture, endContrastCapture, finalizeContrastProbe, clearContrastProbe,
     startInjectionCalibration, setInjectionCalibSide, finalizeInjectionCalibration, clearInjectionCalibration, getInjectionPeakScore,
+    getFingerprintSnapshot, setFingerprintDiff,
   };
 }

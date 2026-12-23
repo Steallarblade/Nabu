@@ -8,7 +8,11 @@ import { sanitizeXrayEvent } from '../src/core/xrayEvents.js';
 import { ADAPTERS } from '../src/core/adapters.js';
 import { buildLayerInventory } from '../src/core/gguf.js';
 import { INJECTION_CALIBRATION, runLayer1SelfTest, scanPromptSurface, scoreInjectionDirection } from '../src/core/injectionScan.js';
+import { buildRunFingerprint, diffFingerprints, parseFingerprintJson } from '../src/core/fingerprint.js';
 import { PANEL_INFO } from '../src/renderer/infoHelp.js';
+import { GUIDE_SECTIONS } from '../src/renderer/guideData.js';
+import { resolveDefaultXrayServerExe } from '../src/core/xrayRuntime.js';
+import { buildHereticArgs } from '../src/core/hereticRunner.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -216,4 +220,100 @@ test('runLayer1SelfTest passes all 4 built-in checks and 3-vs-3 calibration sets
   for (const [k, v] of Object.entries(PANEL_INFO)) {
     assert.ok(v.title && v.shows && v.inside, `PANEL_INFO.${k} missing fields`);
   }
+});
+
+test('Fingerprint builder, JSON round-trip, and diff compute per-layer norm drift without text fields', () => {
+  const fpA = buildRunFingerprint({
+    label: 'Qwen-IQ4_XS',
+    modelName: 'Qwen-27B',
+    quant: 'IQ4_XS',
+    tps: 32.0,
+    layers: [
+      { norm: 10.0, mean: 0.1, std: 0.5, max_abs: 2.0, ms: 0.4 },
+      { norm: 20.0, mean: 0.2, std: 0.6, max_abs: 3.0, ms: 0.5 },
+    ],
+  });
+  const parsed = parseFingerprintJson(JSON.stringify(fpA));
+  assert.equal(parsed.schema, 'llm-iv-fingerprint/v1');
+  assert.equal(parsed.layers.length, 2);
+
+  const fpB = buildRunFingerprint({
+    label: 'Qwen-Q6_K',
+    tps: 28.0,
+    layers: [
+      { norm: 11.0, mean: 0.1, std: 0.5, max_abs: 2.1, ms: 0.5 },
+      { norm: 24.0, mean: 0.2, std: 0.6, max_abs: 3.2, ms: 0.6 },
+    ],
+  });
+  const diff = diffFingerprints(parsed, fpB);
+  assert.equal(diff.layersCompared, 2);
+  assert.equal(diff.peakDriftLayer, 1);
+  assert.equal(Math.round(diff.peakDriftPct), 20);
+  assert.equal(Math.round(diff.meanAbsNormDriftPct), 15);
+  assert.equal(diff.tpsDelta, -4);
+});
+
+test('sanitizeXrayEvent preserves attn spotlight events and strips unknown fields', () => {
+  const cap = sanitizeXrayEvent({ type: 'capabilities', capture: 'full', attn_weights_enabled: true });
+  assert.equal(cap.attn_weights_enabled, true);
+
+  const ev = sanitizeXrayEvent({
+    type: 'attn',
+    seq: 12,
+    ts_ms: 456,
+    run_id: 1,
+    slot: 0,
+    token_idx: 7,
+    layer: 24,
+    kv_len: 128,
+    positions: [0, 14, 127],
+    weights: [0.42, 0.21, 0.11],
+    prompt: 'never-allow',
+  });
+  assert.equal(ev.type, 'attn');
+  assert.equal(ev.kv_len, 128);
+  assert.deepEqual(ev.positions, [0, 14, 127]);
+  assert.deepEqual(ev.weights, [0.42, 0.21, 0.11]);
+  assert.equal('prompt' in ev, false);
+});
+
+test('GUIDE_SECTIONS provides Simplified, Deep-Dive, diagrams, examples, and HTTPS paper sources for all 13 topics', () => {
+  assert.equal(GUIDE_SECTIONS.length, 13);
+  for (const s of GUIDE_SECTIONS) {
+    assert.ok(s.id && s.title && s.panels && s.diagram && s.simple && s.deep && s.example, `missing fields in ${s.id}`);
+    assert.notEqual(s.simple, s.deep, `simple and deep should differ in ${s.id}`);
+    assert.ok(Array.isArray(s.sources) && s.sources.length >= 1, `missing sources in ${s.id}`);
+    for (const src of s.sources) {
+      assert.ok(src.label && /^https:\/\//.test(src.url), `invalid source in ${s.id}`);
+    }
+  }
+});
+
+test('resolveDefaultXrayServerExe prefers bundled process.resourcesPath/xray before sibling llama.cpp', () => {
+  const bundled = resolveDefaultXrayServerExe({
+    resourcesPath: 'C:\\Portable\\resources',
+    repoRoot: 'C:\\Dev\\visualizer',
+    existsSync: (p) => p.includes('Portable'),
+  });
+  assert.equal(bundled, path.join('C:\\Portable\\resources', 'xray', 'llama-server.exe'));
+
+  const devFallback = resolveDefaultXrayServerExe({
+    resourcesPath: 'C:\\Portable\\resources',
+    repoRoot: 'C:\\Dev\\visualizer',
+    existsSync: () => false,
+  });
+  assert.ok(devFallback.endsWith(path.join('llama.cpp', 'build-xray', 'bin', 'Release', 'llama-server.exe')));
+});
+
+test('buildHereticArgs validates model and formats CLI arguments cleanly without shell strings', () => {
+  assert.throws(() => buildHereticArgs({ model: '' }), /model/i);
+  const args = buildHereticArgs({ model: 'Qwen/Qwen3-8B', outputDir: 'E:\\out\\heretic', trials: 40, batchSize: 8, device: 'cuda' });
+  assert.equal(args[0], 'Qwen/Qwen3-8B');
+  assert.ok(args.includes('--output-dir'));
+  assert.ok(args.includes('--n-trials'));
+  assert.equal(args[args.indexOf('--n-trials') + 1], '40');
+  assert.ok(args.includes('--batch-size'));
+  assert.equal(args[args.indexOf('--batch-size') + 1], '8');
+  assert.ok(args.includes('--device'));
+  assert.equal(args[args.indexOf('--device') + 1], 'cuda');
 });

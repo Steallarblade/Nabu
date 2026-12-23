@@ -1,7 +1,9 @@
 import { num } from '../core/util.js';
 import { makeCustomTopic, TOPIC_ANCHORS } from '../core/pca.js';
 import { INJECTION_CALIBRATION, runLayer1SelfTest, scanPromptSurface } from '../core/injectionScan.js';
+import { diffFingerprints, parseFingerprintJson } from '../core/fingerprint.js';
 import { PANEL_INFO } from './infoHelp.js';
+import { GUIDE_SECTIONS } from './guideData.js';
 import { renderInventory } from './layers.js';
 import { BUILD_TIMESTAMP } from './build-info.js';
 import { createXrayView } from './xrayView.js';
@@ -13,6 +15,7 @@ const statsBar = $('stats');
 const panelLayers = $('panel-layers');
 const panelXray = $('panel-xray');
 const panelOps = $('panel-ops');
+const panelGuide = $('panel-guide');
 const logEl = $('log');
 const enginesEl = $('engines');
 const modelSelect = $('model-select');
@@ -60,6 +63,7 @@ const xrayView = createXrayView({
   routeCanvas: $('xray-route-canvas'),
   routeStatus: $('xray-route-status'),
   routeSummary: $('xray-route-summary'),
+  routeHover: $('xray-route-hover'),
   replayToggle: $('xray-replay-toggle'),
   replayPlay: $('xray-replay-play'),
   replayPrev: $('xray-replay-prev'),
@@ -69,8 +73,14 @@ const xrayView = createXrayView({
   replayLabel: $('xray-replay-label'),
   injectMeterFill: $('xray-inject-meter-fill'),
   injectScore: $('xray-inject-score'),
+  attnCanvas: $('xray-attn-canvas'),
+  attnStatus: $('xray-attn-status'),
+  attnSummary: $('xray-attn-summary'),
+  fpCanvas: $('xray-fp-canvas'),
+  fpSummary: $('xray-fp-summary'),
   onInspectTensor: (tensorName) => void inspectTensorHeatmap(tensorName),
 });
+let fingerprintBaselineA = null;
 
 function renderLayer1Scan(targetEl, text) {
   if (!targetEl) return;
@@ -283,6 +293,10 @@ function setXrayStatus(payload = {}) {
   $('xray-inject-calibrate').disabled = !canSend || xrayUi.captureMode !== 'full';
   $('xray-inject-sandbox').disabled = !canSend || xrayUi.captureMode !== 'full';
   $('xray-heatmap-load').disabled = !canSend;
+  for (const id of ['xray-steer-reset', 'xray-steer-apply-gain', 'xray-steer-mute', 'xray-steer-capture-dir', 'xray-steer-apply-alpha', 'xray-steer-apply-neuron', 'xray-steer-clear-neurons']) {
+    if ($(id)) $(id).disabled = !canSend || xrayUi.captureMode === 'off';
+  }
+  if (!canSend && $('xray-steer-badge')) $('xray-steer-badge').hidden = true;
   $('xray-capture-mode').disabled = active;
   $('xray-fit-mode').disabled = active;
   $('xray-cpu-moe').disabled = active || $('xray-cpu-moe-all').checked;
@@ -290,6 +304,7 @@ function setXrayStatus(payload = {}) {
   $('xray-opt-lens').disabled = active;
   $('xray-opt-matmul').disabled = active;
   $('xray-opt-attn').disabled = active;
+  if ($('xray-opt-attn-weights')) $('xray-opt-attn-weights').disabled = active;
   xrayView.setStatus(payload);
   renderXrayNumbers();
   if (payload.state === 'loading') $('xray-status').textContent = 'engine loading model';
@@ -327,7 +342,7 @@ function setXrayEvent(event = {}) {
     queueUi('xray-numbers', renderXrayNumbers);
     return;
   }
-  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul' || event.type === 'lens' || event.type === 'route' || event.type === 'spec_round') {
+  if (event.type === 'layer' || event.type === 'vec_sample' || event.type === 'matmul' || event.type === 'lens' || event.type === 'route' || event.type === 'attn' || event.type === 'spec_round') {
     xrayView.onEvent(event, xrayUi);
     return;
   }
@@ -771,18 +786,123 @@ async function scanEngines() {
 }
 
 function setTab(kind) {
-  const active = kind === 'ops' ? 'ops' : kind === 'xray' ? 'xray' : 'layers';
+  const active = kind === 'ops' ? 'ops' : kind === 'xray' ? 'xray' : kind === 'guide' ? 'guide' : 'layers';
   panelLayers.classList.toggle('off', active !== 'layers');
   panelXray.classList.toggle('off', active !== 'xray');
   panelOps.classList.toggle('off', active !== 'ops');
+  if (panelGuide) panelGuide.classList.toggle('off', active !== 'guide');
   for (const tab of document.querySelectorAll('.tab')) tab.classList.toggle('active', tab.dataset.tab === active);
   if (active === 'xray') xrayView.redraw();
+}
+
+let guideDepth = 'simple';
+let guideQuery = '';
+function renderGuide() {
+  const cardsRoot = $('guide-cards');
+  const jumpRoot = $('guide-jump');
+  const countEl = $('guide-search-count');
+  if (!cardsRoot) return;
+  const q = guideQuery.trim().toLowerCase();
+  const filtered = q
+    ? GUIDE_SECTIONS.filter((sec) => {
+      const hay = [
+        sec.title, sec.panels, sec.simple, sec.deep, sec.example,
+        ...(sec.sources || []).map((s) => s.label),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    })
+    : GUIDE_SECTIONS;
+
+  if (countEl) countEl.textContent = `${filtered.length} of ${GUIDE_SECTIONS.length} topics`;
+  if (jumpRoot) {
+    jumpRoot.replaceChildren();
+    for (const sec of filtered) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'guide-jump-pill';
+      btn.textContent = sec.title.replace(/^\d+\.\s*/, '');
+      btn.addEventListener('click', () => {
+        document.getElementById(`guide-sec-${sec.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      jumpRoot.append(btn);
+    }
+  }
+  cardsRoot.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = `No guide topics matched "${guideQuery.trim()}". Try searching "MoE", "KV cache", "Logit Lens", "PCA", or "quantization".`;
+    cardsRoot.append(empty);
+  }
+  for (const sec of filtered) {
+    const card = document.createElement('article');
+    card.className = 'guide-card';
+    card.id = `guide-sec-${sec.id}`;
+
+    const head = document.createElement('div');
+    head.className = 'guide-card-head';
+    const h3 = document.createElement('h3');
+    h3.textContent = sec.title;
+    const tag = document.createElement('span');
+    tag.className = 'guide-panel-tag';
+    tag.textContent = `In this app: ${sec.panels}`;
+    head.append(h3, tag);
+
+    const pre = document.createElement('pre');
+    pre.className = 'guide-diagram';
+    pre.textContent = sec.diagram;
+
+    const body = document.createElement('p');
+    body.className = 'guide-body';
+    body.textContent = guideDepth === 'deep' ? sec.deep : sec.simple;
+
+    const ex = document.createElement('div');
+    ex.className = 'guide-example';
+    const exLabel = document.createElement('b');
+    exLabel.textContent = 'Example:';
+    ex.append(exLabel, document.createTextNode(sec.example));
+
+    card.append(head, pre, body, ex);
+    if (Array.isArray(sec.sources) && sec.sources.length) {
+      const srcBox = document.createElement('div');
+      srcBox.className = 'guide-sources';
+      const lbl = document.createElement('span');
+      lbl.className = 'guide-sources-label';
+      lbl.textContent = 'Further Reading (Papers & Research)';
+      srcBox.append(lbl);
+      for (const s of sec.sources) {
+        const a = document.createElement('a');
+        a.className = 'guide-source-link';
+        a.href = s.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = `↗ ${s.label}`;
+        srcBox.append(a);
+      }
+      card.append(srcBox);
+    }
+    cardsRoot.append(card);
+  }
+  for (const b of document.querySelectorAll('.guide-depth-btn')) {
+    b.classList.toggle('active', b.dataset.depth === guideDepth);
+  }
 }
 
 async function boot() {
   if (!iv?.invoke) { statusline.textContent = 'Desktop bridge is unavailable'; return; }
   $('build-stamp').textContent = `Build ${BUILD_TIMESTAMP}`;
   renderInventory(inventoryEl, null);
+  renderGuide();
+  $('guide-search')?.addEventListener('input', (e) => {
+    guideQuery = e.target.value || '';
+    renderGuide();
+  });
+  for (const b of document.querySelectorAll('.guide-depth-btn')) {
+    b.addEventListener('click', () => {
+      guideDepth = b.dataset.depth === 'deep' ? 'deep' : 'simple';
+      renderGuide();
+    });
+  }
   setFlow({ state: 'idle', source: 'No active request' });
   $('scanbtn').addEventListener('click', () => void scanEngines());
   $('xray-choose-model').addEventListener('click', async () => {
@@ -823,9 +943,10 @@ async function boot() {
     const lensEnabled = captureMode === 'full' && $('xray-opt-lens').checked;
     const matmulEnabled = captureMode === 'full' && $('xray-opt-matmul').checked;
     const attnResidualEnabled = captureMode === 'full' && $('xray-opt-attn').checked;
+    const attnWeightsEnabled = captureMode !== 'off' && $('xray-opt-attn-weights')?.checked === true;
     xrayUi.phase = null; xrayUi.captureMode = captureMode; xrayUi.promptTokens = null; xrayUi.cachedTokens = null; xrayUi.promptProcessed = null; xrayUi.prefillProcessed = null; xrayUi.prefillTotal = null; xrayUi.generated = null; xrayUi.finalCount = null; xrayUi.tps = null; xrayUi.dropped = null;
     xrayView.resetRun();
-    xrayView.setStatus({ captureMode, lensEnabled, matmulEnabled, attnResidualEnabled });
+    xrayView.setStatus({ captureMode, lensEnabled, matmulEnabled, attnResidualEnabled, attnWeightsEnabled });
     renderXrayNumbers();
     const result = await iv.invoke('xray-start', {
       modelPath: xrayUi.modelPath,
@@ -839,6 +960,7 @@ async function boot() {
       lensEnabled,
       matmulEnabled,
       attnResidualEnabled,
+      attnWeightsEnabled,
     });
     if (!result?.ok) {
       $('xray-status').textContent = result?.error || 'X-Ray server could not start.';
@@ -850,6 +972,7 @@ async function boot() {
       $('xray-opt-lens').disabled = false;
       $('xray-opt-matmul').disabled = false;
       $('xray-opt-attn').disabled = false;
+      if ($('xray-opt-attn-weights')) $('xray-opt-attn-weights').disabled = false;
     }
   });
   $('xray-heatmap-load').addEventListener('click', async () => {
@@ -1187,6 +1310,207 @@ async function boot() {
       : '';
     const surface = scanPromptSurface(INJECTION_CALIBRATION.sandboxInjected);
     $('xray-inject-status').textContent = `Sandbox complete · Layer 1: ${surface.level.toUpperCase()} (${surface.score}/100) · Layer 2 peak: Clean ${cleanTxt} vs Injected ${injTxt}${deltaTxt}.`;
+  });
+
+  // Model & Quantization Fingerprint Diff (numeric-only, zero text saved)
+  const makeCurrentFingerprint = () => {
+    const g = xrayUi.gguf;
+    const rawName = (g?.name || '').trim();
+    const fileStem = (g?.fileName || '').replace(/\.gguf$/i, '').trim();
+    const niceName = (!rawName || /^model$/i.test(rawName)) ? (fileStem || rawName || 'Current X-Ray run') : rawName;
+    const quantStr = g?.quant || (g?.fileType != null ? `GGUF ftype ${g.fileType}` : '');
+    return xrayView.getFingerprintSnapshot({
+      label: niceName,
+      modelName: niceName,
+      architecture: g?.architecture || '',
+      quant: quantStr,
+    });
+  };
+  $('xray-fp-capture-a')?.addEventListener('click', () => {
+    const fp = makeCurrentFingerprint();
+    if (!fp.layers.length) {
+      $('xray-fp-summary').textContent = 'No layer stats captured yet — send a prompt in Light or Full mode first.';
+      return;
+    }
+    fingerprintBaselineA = fp;
+    $('xray-fp-compare').disabled = false;
+    $('xray-fp-export').disabled = false;
+    $('xray-fp-clear').hidden = false;
+    $('xray-fp-summary').textContent = `Baseline A captured: "${fp.label}" (${fp.layers.length} layers${fp.tps != null ? ` · ${fp.tps.toFixed(1)} tok/s` : ''}) · zero text saved.`;
+  });
+  $('xray-fp-compare')?.addEventListener('click', () => {
+    if (!fingerprintBaselineA) return;
+    const fpB = makeCurrentFingerprint();
+    if (!fpB.layers.length) {
+      $('xray-fp-summary').textContent = 'No current layer stats to compare — send a prompt first.';
+      return;
+    }
+    const diff = diffFingerprints(fingerprintBaselineA, fpB);
+    xrayView.setFingerprintDiff(diff);
+    const driftTxt = diff.meanAbsNormDriftPct != null ? `mean |Δnorm| ${diff.meanAbsNormDriftPct.toFixed(2)}% (peak L${diff.peakDriftLayer}: ${diff.peakDriftPct.toFixed(1)}%)` : 'no overlapping layers';
+    const msTxt = diff.meanMsDelta != null ? ` · Δms/layer ${diff.meanMsDelta >= 0 ? '+' : ''}${diff.meanMsDelta.toFixed(2)} ms` : '';
+    const tpsTxt = diff.tpsDelta != null ? ` · Δspeed ${diff.tpsDelta >= 0 ? '+' : ''}${diff.tpsDelta.toFixed(1)} tok/s` : '';
+    $('xray-fp-summary').textContent = `Diff (${diff.labelA} → ${diff.labelB}): ${driftTxt}${msTxt}${tpsTxt}.`;
+  });
+  $('xray-fp-export')?.addEventListener('click', () => {
+    if (!fingerprintBaselineA) return;
+    const blob = new Blob([JSON.stringify(fingerprintBaselineA, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fingerprint-${(fingerprintBaselineA.label || 'run').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 32)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  $('xray-fp-import')?.addEventListener('click', () => $('xray-fp-file')?.click());
+  $('xray-fp-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const parsed = parseFingerprintJson(text);
+    e.target.value = '';
+    if (!parsed) {
+      $('xray-fp-summary').textContent = 'Invalid fingerprint JSON (expected schema llm-iv-fingerprint/v1).';
+      return;
+    }
+    fingerprintBaselineA = parsed;
+    $('xray-fp-compare').disabled = false;
+    $('xray-fp-export').disabled = false;
+    $('xray-fp-clear').hidden = false;
+    $('xray-fp-summary').textContent = `Imported Baseline A: "${parsed.label}" (${parsed.layers.length} layers${parsed.tps != null ? ` · ${parsed.tps.toFixed(1)} tok/s` : ''}). Click Compare Current vs A.`;
+  });
+  $('xray-fp-clear')?.addEventListener('click', () => {
+    fingerprintBaselineA = null;
+    xrayView.setFingerprintDiff(null);
+    $('xray-fp-compare').disabled = true;
+    $('xray-fp-export').disabled = true;
+    $('xray-fp-clear').hidden = true;
+    $('xray-fp-summary').textContent = 'Capture a run as Baseline A (e.g. IQ4_XS), switch models/quants, and click Compare to inspect per-layer norm drift & latency delta.';
+  });
+
+  // Stage E1/E2: Non-destructive in-RAM layer gain/mute & full-dim activation steering
+  const updateSteerUi = (st) => {
+    if (!st || !st.ok) {
+      $('xray-steer-status').textContent = st?.error || 'Steering request failed.';
+      return;
+    }
+    const badge = $('xray-steer-badge');
+    if (badge) badge.hidden = !st.active;
+    const parts = [];
+    if (st.gain_overrides > 0) parts.push(`${st.gain_overrides} layer gain override(s)`);
+    if (st.neuron_overrides > 0) parts.push(`${st.neuron_overrides} MLP neuron clamp(s)`);
+    if (st.vector_layers > 0) parts.push(`direction ready (${st.vector_layers}L, α=${Number(st.alpha || 0).toFixed(2)}, L${st.layer_min}..L${st.layer_max})`);
+    $('xray-steer-status').textContent = st.active
+      ? `STEERING ACTIVE (in-RAM only): ${parts.join(' · ')}`
+      : parts.length
+        ? `Stock inference · ${parts.join(' · ')} (adjust α or gain to activate)`
+        : 'Stock inference (no active gain or steering overrides).';
+  };
+  $('xray-steer-gain')?.addEventListener('input', (e) => {
+    $('xray-steer-gain-val').textContent = `${Number(e.target.value).toFixed(2)}×`;
+  });
+  $('xray-steer-alpha')?.addEventListener('input', (e) => {
+    $('xray-steer-alpha-val').textContent = Number(e.target.value).toFixed(2);
+  });
+  $('xray-steer-ndelta')?.addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    $('xray-steer-ndelta-val').textContent = `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+  });
+  $('xray-steer-apply-neuron')?.addEventListener('click', async () => {
+    const layer = Number($('xray-steer-nlayer').value);
+    const neuron = Number($('xray-steer-nidx').value);
+    const delta = Number($('xray-steer-ndelta').value);
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'neuron', layer, neuron, delta }));
+  });
+  $('xray-steer-clear-neurons')?.addEventListener('click', async () => {
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'neuron', layer: -1, neuron: -1, delta: 0 }));
+  });
+  $('xray-steer-apply-gain')?.addEventListener('click', async () => {
+    const layer = Number($('xray-steer-layer').value);
+    const gain = Number($('xray-steer-gain').value);
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'gain', layer, gain }));
+  });
+  $('xray-steer-mute')?.addEventListener('click', async () => {
+    const layer = Number($('xray-steer-layer').value);
+    $('xray-steer-gain').value = '0';
+    $('xray-steer-gain-val').textContent = '0.00×';
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'gain', layer, gain: 0 }));
+  });
+  $('xray-steer-apply-alpha')?.addEventListener('click', async () => {
+    const alpha = Number($('xray-steer-alpha').value);
+    const layer_min = Number($('xray-steer-lmin').value);
+    const layer_max = Number($('xray-steer-lmax').value);
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'alpha', alpha, layer_min, layer_max }));
+  });
+  $('xray-steer-reset')?.addEventListener('click', async () => {
+    $('xray-steer-gain').value = '1';
+    $('xray-steer-gain-val').textContent = '1.00×';
+    $('xray-steer-alpha').value = '0';
+    $('xray-steer-alpha-val').textContent = '0.00';
+    updateSteerUi(await iv.invoke('xray-steer', { action: 'reset' }));
+  });
+  $('xray-steer-capture-dir')?.addEventListener('click', async () => {
+    const promptA = $('xray-contrast-a')?.value?.trim();
+    const promptB = $('xray-contrast-b')?.value?.trim();
+    if (!promptA || !promptB) {
+      $('xray-steer-status').textContent = 'Fill Prompt A and Prompt B in Contrast Probe above first.';
+      return;
+    }
+    $('xray-steer-capture-dir').disabled = true;
+    $('xray-steer-status').textContent = 'Recording full-dim activations 1/2 (Prompt A)…';
+    await iv.invoke('xray-steer', { action: 'record', side: 'A' });
+    const rA = await iv.invoke('xray-send-prompt', { prompt: promptA, maxTokens: 12, thinkingEnabled: false });
+    if (!rA?.ok) {
+      await iv.invoke('xray-steer', { action: 'record', side: 'none' });
+      $('xray-steer-status').textContent = rA?.error || 'Direction capture cancelled.';
+      $('xray-steer-capture-dir').disabled = false;
+      return;
+    }
+    $('xray-steer-status').textContent = 'Recording full-dim activations 2/2 (Prompt B)…';
+    await iv.invoke('xray-steer', { action: 'record', side: 'B' });
+    const rB = await iv.invoke('xray-send-prompt', { prompt: promptB, maxTokens: 12, thinkingEnabled: false });
+    $('xray-steer-capture-dir').disabled = false;
+    if (!rB?.ok) {
+      await iv.invoke('xray-steer', { action: 'record', side: 'none' });
+      $('xray-steer-status').textContent = rB?.error || 'Direction capture cancelled.';
+      return;
+    }
+    const fin = await iv.invoke('xray-steer', { action: 'record', side: 'finalize' });
+    updateSteerUi(fin);
+  });
+
+  // Stage E3: External Heretic CLI GUI wrapper
+  $('heretic-check')?.addEventListener('click', async () => {
+    const bin = $('heretic-bin')?.value?.trim() || 'heretic';
+    $('heretic-status').textContent = `Checking "${bin}"…`;
+    const res = await iv.invoke('heretic-check', { hereticBin: bin });
+    $('heretic-status').textContent = res?.available ? `Ready: ${res.summary}` : (res?.reason || 'Heretic CLI not found.');
+  });
+  $('heretic-browse-out')?.addEventListener('click', async () => {
+    const res = await iv.invoke('heretic-pick-dir');
+    if (res?.ok && res.path) $('heretic-out').value = res.path;
+  });
+  $('heretic-run')?.addEventListener('click', async () => {
+    const res = await iv.invoke('heretic-start', {
+      hereticBin: $('heretic-bin')?.value?.trim() || 'heretic',
+      model: $('heretic-model')?.value?.trim() || '',
+      outputDir: $('heretic-out')?.value?.trim() || '',
+      trials: Number($('heretic-trials')?.value || 50),
+      device: $('heretic-device')?.value || 'auto',
+    });
+    if (!res?.ok) $('heretic-status').textContent = res?.error || 'Could not start Heretic.';
+  });
+  $('heretic-stop')?.addEventListener('click', async () => { await iv.invoke('heretic-stop'); });
+  iv.on('heretic-log', (p) => {
+    if (Array.isArray(p?.logs) && $('heretic-log')) {
+      $('heretic-log').textContent = p.logs.join('\n');
+      $('heretic-log').scrollTop = $('heretic-log').scrollHeight;
+    }
+  });
+  iv.on('heretic-status', (p) => {
+    if ($('heretic-status') && p?.message) $('heretic-status').textContent = p.message;
+    if ($('heretic-run')) $('heretic-run').disabled = !!p?.running;
+    if ($('heretic-stop')) $('heretic-stop').disabled = !p?.running;
   });
 
   // Contextual "i" info popovers across all panels

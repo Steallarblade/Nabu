@@ -52,4 +52,24 @@ export const PANEL_INFO = {
     shows: 'Layer 1 passively scans prompt text in-memory for Unicode smuggling, role-tag spoofing, exfil URLs, and override phrases (heuristic). Layer 2 calibrates a 3-vs-3 benign/override direction at the peak layer and scores live activations (experimental research signal, not a firewall).',
     inside: 'Prompt injections try to hijack a model\'s internal representation away from the user\'s task. Watching the calibrated direction score and Clean vs. Injected Sandbox shows whether untrusted text is shifting the model\'s mid-layer activations.',
   },
+  'attn-spotlight': {
+    title: 'Attention Spotlight (Opt-In · -fa off)',
+    shows: 'A live bar chart of which earlier KV-cache token positions (pos #0 .. pos #(N-1)) the model\'s full-attention heads are focusing on most strongly while generating the current token.',
+    inside: 'Standard Flash Attention fuses Q·K^T on GPU without storing the attention matrix. Turning Flash Attention off (-fa off) materializes kq_soft_max so X-Ray can average head weights and reveal which earlier tokens (e.g. system prompt vs. an injected line) are pulling attention.',
+  },
+  'fingerprint-diff': {
+    title: 'Model & Quantization Fingerprint Diff',
+    shows: 'Compares two anonymized numeric run profiles (Baseline A vs. Current B) layer-by-layer: relative L2 norm drift (%), per-layer latency delta (ms), and throughput (tok/s). Exports/imports pure JSON numbers — zero prompt or output text.',
+    inside: 'Different quantizations (e.g. IQ4_XS vs. Q6_K) or architectures (Dense vs. MoE) introduce distinct numerical drift across transformer layers. Plotting per-layer norm drift shows exactly which layers are most sensitive to quantization noise.',
+  },
+  'steering-editor': {
+    title: 'Stage E1/E2: In-RAM Layer & Activation Steering',
+    shows: 'Non-destructive RAM-only controls: multiply any layer\'s output by a gain (0.0× mute to 2.0× boost) or add α × (mean_B - mean_A) captured from Contrast Probe A vs B across a chosen layer range. Your .gguf file on disk is never modified.',
+    inside: 'Because concepts and styles are linear directions in the residual stream, adding a small scaled direction vector at middle layers steers tone/style live, while muting individual layers reveals which layers are critical vs. redundant.',
+  },
+  'heretic-wrapper': {
+    title: 'Stage E3: Heretic External Workflow',
+    shows: 'An optional GUI wrapper around the open-source Heretic CLI (p-e-w/heretic). Streams live Optuna trial progress without bundling a 5 GB Python/PyTorch runtime inside the portable .exe.',
+    inside: 'Heretic operates on unquantized Hugging Face checkpoints (not .gguf) to optimize per-layer directional ablation. Once converted back to GGUF, you can load the result in X-Ray and compare Before vs. After using Contrast Probe and Fingerprint Diff.',
+  },
 };

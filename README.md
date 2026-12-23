@@ -60,6 +60,11 @@ A local-first Electron desktop visualizer and patched `llama.cpp` telemetry serv
    ```powershell
    npm test
    ```
+5. Build & verify a 1-folder portable Windows `.exe` release (bundles `resources\xray\` + CUDA runtime DLLs + `SHA256SUMS.txt`):
+   ```powershell
+   npm run package:win
+   powershell -ExecutionPolicy Bypass -File scripts\verify-package.ps1
+   ```
 
 ---
 
@@ -83,7 +88,12 @@ See [xray/README.md](xray/README.md) for the exact clone, patch, and CUDA CMake 
 - **GPU Logit Lens:** Runs a batched `ggml_mul_mat` on the GPU against `output_norm.weight` and `output.weight` for 6 dynamically spaced layers (`L0 .. L(N-1)`), showing top-5 next-token guesses and probabilities.
 - **Quantized Weight Heatmap (Click-to-Inspect):** On-demand `64×64` downsampled heatmap dequantized via `ggml` type traits — click any tensor row in **Model layers** or **Matrices Firing** to inspect it immediately.
 - **MoE Expert Routing & Topic Specialization Map:** Live `Layers × Experts` router-weight grid; running **Probe Landmarks** on an MoE model automatically maps which `(Layer, Expert)` pairs specialize in each topic and highlights active domain specialists during live chat.
-- **Contextual `ⓘ` Info Popovers:** Click the `i` button on any major panel (VRAM/RAM Budget Bar, Inner Loop, Live Layer Strip, 3D/Stacked 2.5D, Matrices Firing, Logit Lens, Weight Heatmap, MoE Routing, Contrast Probe, Injection Inspector) for an instant popup explaining both what the UI shows and how that mechanism works inside the LLM.
+- **Opt-in Attention Spotlight (`-fa off`):** Taps `kq_soft_max-N` in `xray.cpp` when enabled before launch, averages head attention weights across KV positions (≤2048 tokens), and plots the top-16 attended prompt positions live (zero overhead when off).
+- **Model & Quantization Fingerprint Diff:** Capture, export, import, and diff anonymized numeric-only run profiles (`llm-iv-fingerprint/v1` — per-layer `norm`, `ms`, `topic_sep`, `tok/s`, zero prompt/output text) to inspect quantization drift (e.g. `IQ4_XS` vs. `Q6_K`) or Dense vs. MoE differences.
+- **Stage E1/E2 — In-RAM Layer & Activation Steering (Non-Destructive):** Adjust per-layer gain/mute (`0.0×`–`2.0×`) or capture full-dimensional Contrast Probe directions (`mean_B - mean_A`) inside `llama-server` and steer live with an `α` slider + unmistakable `STEERING ACTIVE` safety badge (`.gguf` on disk is never modified).
+- **Stage E3 — Optional Heretic Workflow Wrapper:** Clean GUI wrapper for an optional local `p-e-w/heretic` CLI install (with `scripts/install-dependencies.ps1 -InstallHeretic` bundled in portable releases).
+- **Built-in "How LLMs Work" Guide Tab:** Dedicated tab next to `Operations` with a **Simplified / Deep-Dive** toggle, live search bar, 13 visual diagram cards (including real research paper links, Stage E steering/Heretic mini-tutorial, and the "Evil Qwen" single-neuron case study), and direct references to every visualization in the app.
+- **Contextual `ⓘ` Info Popovers:** Click the `i` button on any major panel (VRAM/RAM Budget Bar, Inner Loop, Live Layer Strip, 3D/Stacked 2.5D/Exact Layer Grid, Matrices Firing, Logit Lens, Weight Heatmap, MoE Routing, Contrast Probe, Injection Inspector, Attention Spotlight, Fingerprint Diff) for an instant popup explaining both what the UI shows and how that mechanism works inside the LLM.
 - **2-Layer Prompt Injection & Override Inspector:**
   - *Layer 1 (Light Passive Scan — Attach + X-Ray):* Instant in-memory surface hygiene check for invisible Unicode smuggling (zero-width, BiDi overrides, Tag block `U+E0000`), role-tag spoofing, Markdown exfil URLs, encoded blobs, and override phrasing, plus a one-click **Test Layer 1** built-in 4-case self-test (heuristic, never saved).
   - *Layer 2 (Deep X-Ray Activation Probe — Full mode):* Calibrates a 3-vs-3 benign-vs-override direction vector at the model's peak separation layer, scores live `vec_sample` activations on a real-time meter, and includes an ephemeral **Clean vs. Injected Sandbox** with separation delta reporting (experimental research signal).
@@ -99,9 +109,8 @@ See [xray/README.md](xray/README.md) for the exact clone, patch, and CUDA CMake 
 ## Roadmap
 
 - **Stage C (Core complete):** Multi-engine adapter architecture, M7 MoE routing, zero-patch Strata `/metrics` live polling (speculative decode + 3-tier expert cache), and `spec_round` Inner Loop support.
-- **Polish:** Built-in interactive "How LLMs Work" Guide tab (Short / Deep-dive + Brain vs. Transformer myth-buster), anonymized Quantization & Model Fingerprint Diff, and opt-in Attention Spotlight (`--flash-attn off`).
-- **Stage D:** Portable 1-folder Windows x64 release package (`electron-builder` + bundled `llama-server.exe` & CUDA DLLs).
-- **Stage E:** Non-destructive in-RAM layer gain/mute & activation steering, plus optional Heretic workflow visualization.
+- **Stage D (Complete):** Portable 1-folder Windows x64 release package (`npm run package:win` + bundled `resources\xray\` & CUDA DLLs + `SHA256SUMS.txt` + `scripts/verify-package.ps1` + MIT `LICENSE`).
+- **Stage E (Complete):** Non-destructive in-RAM layer gain/mute & full-dim activation steering (`POST /xray/steer`), optional Heretic GUI wrapper, and bundled `install-dependencies.ps1` (`-InstallHeretic`).
 
 ---
 

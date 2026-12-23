@@ -18,6 +18,7 @@
       <button class="tab active" id="tab-layers" data-tab="layers">Model layers</button>
       <button class="tab" id="tab-xray" data-tab="xray">Live X-Ray</button>
       <button class="tab" id="tab-ops" data-tab="ops">Operations</button>
+      <button class="tab" id="tab-guide" data-tab="guide">How LLMs Work</button>
     </nav>
     <section class="panel" id="panel-layers">
       <div class="inventory" id="inventory"></div>
@@ -86,6 +87,7 @@
             <label title="Run GPU Logit Lens on 6 sampled layers (Full mode)"><input id="xray-opt-lens" type="checkbox" checked> Logit Lens (GPU)</label>
             <label title="Stream ~500 MUL_MAT weight names per token (slower)"><input id="xray-opt-matmul" type="checkbox"> Stream matmuls</label>
             <label title="Also copy attn_residual-N vectors (2x GPU copies)"><input id="xray-opt-attn" type="checkbox"> attn_residual</label>
+            <label title="Tap kq_soft_max attention weights (forces --flash-attn off; allocates larger attention buffers — recommended Context ≤ 2048)"><input id="xray-opt-attn-weights" type="checkbox"> Attention Spotlight (-fa off · ctx ≤ 2048)</label>
           </div>
           <label class="xray-token-option"><input id="xray-token-ids" type="checkbox"> Include token IDs</label>
           <p id="xray-token-warning" class="xray-warning">Token IDs can be decoded back into text. Leave this off unless you need them.</p>
@@ -150,6 +152,7 @@
         <div class="xray-live-head">
           <div class="xray-live-title">
             <span id="xray-live-badge" class="xray-cap-badge mode-off">CAPTURE: OFF</span>
+            <span id="xray-steer-badge" class="xray-steer-badge" hidden>STEERING ACTIVE</span>
             <span id="xray-live-shape" class="muted small">Awaiting first run (graph dimensions probed automatically)</span>
           </div>
           <div id="xray-live-summary" class="xray-live-summary">Phase: idle · Token #0 · Speed: — · Cache: — · Dropped: 0</div>
@@ -279,7 +282,8 @@
             <h3>MoE Expert Routing <span class="muted small">(Layers × Experts · router weights)</span> <button type="button" class="info-btn" data-info="moe-routing" aria-label="Explain MoE Expert Routing">i</button></h3>
             <span id="xray-route-status" class="muted small">Dense model: every token uses the full MLP</span>
           </div>
-          <canvas id="xray-route-canvas" class="xray-canvas xray-canvas-sm"></canvas>
+          <div id="xray-route-hover" class="xray-readout">Hover any cell to inspect exact Layer, Expert ID, router weight, and sync Layer Strip.</div>
+          <canvas id="xray-route-canvas" class="xray-canvas xray-canvas-moe"></canvas>
           <div id="xray-route-summary" class="muted small">Awaiting MoE routing events (dense models do not route experts).</div>
         </div>
         <div class="xray-card">
@@ -317,6 +321,78 @@
           </div>
           <div id="xray-inject-status" class="muted small">Calibrate in Full mode to score live activations against an override direction (research signal only — not a security firewall).</div>
         </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Attention Spotlight <span class="muted small">(top attended prompt positions · opt-in -fa off)</span> <button type="button" class="info-btn" data-info="attn-spotlight" aria-label="Explain Attention Spotlight">i</button></h3>
+            <span id="xray-attn-status" class="muted small">Enable "Attention Spotlight (-fa off)" before launch</span>
+          </div>
+          <canvas id="xray-attn-canvas" class="xray-canvas xray-canvas-sm"></canvas>
+          <div id="xray-attn-summary" class="muted small">Waiting for kq_soft_max attention weight events (requires --flash-attn off).</div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Model &amp; Quantization Fingerprint Diff <span class="muted small">(anonymized numbers only · zero text saved)</span> <button type="button" class="info-btn" data-info="fingerprint-diff" aria-label="Explain Fingerprint Diff">i</button></h3>
+            <div class="xray-card-controls">
+              <button class="action secondary xray-clear-btn" id="xray-fp-capture-a" title="Save current run's numeric layer stats as Baseline A">Capture Baseline A</button>
+              <button class="action secondary xray-clear-btn" id="xray-fp-compare" disabled title="Compare current run against Baseline A">Compare Current vs A</button>
+              <button class="action secondary xray-clear-btn" id="xray-fp-export" disabled title="Download Baseline A as anonymized numeric JSON">Export A</button>
+              <button class="action secondary xray-clear-btn" id="xray-fp-import" title="Load a previously exported numeric fingerprint JSON as Baseline A">Import A</button>
+              <input id="xray-fp-file" type="file" accept=".json,application/json" hidden>
+              <button class="action secondary xray-clear-btn" id="xray-fp-clear" hidden>Clear</button>
+            </div>
+          </div>
+          <canvas id="xray-fp-canvas" class="xray-canvas xray-canvas-sm"></canvas>
+          <div id="xray-fp-summary" class="muted small">Capture a run as Baseline A (e.g. IQ4_XS), switch models/quants, and click Compare to inspect per-layer norm drift &amp; latency delta.</div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Stage E1/E2: In-RAM Layer &amp; Activation Steering <span class="muted small">(non-destructive · .gguf untouched on disk)</span> <button type="button" class="info-btn" data-info="steering-editor" aria-label="Explain Steering Editor">i</button></h3>
+            <div class="xray-card-controls">
+              <button class="action secondary xray-clear-btn" id="xray-steer-reset" disabled>Reset to Stock</button>
+            </div>
+          </div>
+          <div class="xray-steer-row">
+            <label>Layer<input id="xray-steer-layer" type="number" min="0" max="512" value="20"></label>
+            <label>Gain (<span id="xray-steer-gain-val">1.00×</span>)<input id="xray-steer-gain" type="range" min="0" max="2" step="0.05" value="1"></label>
+            <button class="action secondary xray-clear-btn" id="xray-steer-apply-gain" disabled>Apply Gain</button>
+            <button class="action secondary xray-clear-btn" id="xray-steer-mute" disabled>Mute (0×)</button>
+          </div>
+          <div class="xray-steer-row">
+            <button class="action secondary xray-clear-btn" id="xray-steer-capture-dir" disabled title="Record full-dim Contrast Probe A vs B direction directly inside llama-server">Capture Direction (Contrast A → B)</button>
+            <label>α (<span id="xray-steer-alpha-val">0.00</span>)<input id="xray-steer-alpha" type="range" min="-2" max="2" step="0.05" value="0"></label>
+            <label>L min<input id="xray-steer-lmin" type="number" min="0" max="512" value="12"></label>
+            <label>L max<input id="xray-steer-lmax" type="number" min="0" max="512" value="30"></label>
+            <button class="action secondary xray-clear-btn" id="xray-steer-apply-alpha" disabled>Apply α</button>
+          </div>
+          <div class="xray-steer-row">
+            <label title="Layer index for single-neuron SwiGLU MLP clamp">MLP Layer<input id="xray-steer-nlayer" type="number" min="0" max="512" value="34"></label>
+            <label title="Exact neuron index inside ffn_swiglu-N (e.g. 3838)">Neuron #<input id="xray-steer-nidx" type="number" min="0" max="131072" value="3838"></label>
+            <label>Boost Δ (<span id="xray-steer-ndelta-val">+0.75</span>)<input id="xray-steer-ndelta" type="range" min="-5" max="5" step="0.05" value="0.75"></label>
+            <button class="action secondary xray-clear-btn" id="xray-steer-apply-neuron" disabled>Apply Neuron</button>
+            <button class="action secondary xray-clear-btn" id="xray-steer-clear-neurons" disabled>Clear Neurons</button>
+          </div>
+          <div id="xray-steer-status" class="muted small">Stock inference (no active gain or steering overrides). Start X-Ray in Light or Full mode to experiment safely in RAM.</div>
+        </div>
+        <div class="xray-card">
+          <div class="xray-card-head">
+            <h3>Stage E3: Heretic Ablation Workflow <span class="muted small">(optional external CLI wrapper · p-e-w/heretic)</span> <button type="button" class="info-btn" data-info="heretic-wrapper" aria-label="Explain Heretic Wrapper">i</button></h3>
+            <div class="xray-card-controls">
+              <button class="action secondary xray-clear-btn" id="heretic-check">Check CLI</button>
+              <button class="action xray-clear-btn" id="heretic-run">Run Heretic</button>
+              <button class="action secondary xray-clear-btn" id="heretic-stop" disabled>Stop</button>
+            </div>
+          </div>
+          <div class="xray-steer-row">
+            <label>CLI<input id="heretic-bin" type="text" value="heretic" spellcheck="false" title="Path to heretic executable or 'heretic' in PATH"></label>
+            <label>HF Model<input id="heretic-model" type="text" placeholder="org/model-id or local HF folder…" spellcheck="false"></label>
+            <label>Output dir<input id="heretic-out" type="text" placeholder="Output folder…" spellcheck="false"></label>
+            <button class="action secondary xray-clear-btn" id="heretic-browse-out">Browse</button>
+            <label>Trials<input id="heretic-trials" type="number" min="1" max="2000" value="50"></label>
+            <label>Device<select id="heretic-device"><option value="auto" selected>auto</option><option value="cuda">cuda</option><option value="cpu">cpu</option></select></label>
+          </div>
+          <div id="heretic-status" class="muted small">Optional external tool — install via scripts/install-dependencies.ps1 -InstallHeretic or pip install heretic-llm.</div>
+          <pre id="heretic-log" class="xray-matmul-list">No Heretic run started.</pre>
+        </div>
       </div>
     </section>
     <section class="panel off" id="panel-ops">
@@ -335,6 +411,26 @@
         <div id="live-telemetry" class="live-telemetry"><span class="muted telemetry-placeholder">Live telemetry unavailable until an API key is accepted.</span></div>
       </div>
       <div class="log" id="log"></div>
+    </section>
+    <section class="panel off" id="panel-guide">
+      <div class="guide-wrap">
+        <div class="guide-head">
+          <div>
+            <h2>How LLMs Work <span class="muted small">(built around this visualizer's live signals)</span></h2>
+            <p class="muted small">Switch between plain-English analogies and architecture/math details. Every concept maps directly to real measurements in this app.</p>
+          </div>
+          <div class="guide-toggle" role="group" aria-label="Guide depth">
+            <button type="button" class="action secondary guide-depth-btn active" id="guide-mode-simple" data-depth="simple">Simplified</button>
+            <button type="button" class="action secondary guide-depth-btn" id="guide-mode-deep" data-depth="deep">Deep-Dive</button>
+          </div>
+        </div>
+        <div class="guide-search-bar">
+          <input id="guide-search" type="search" placeholder="Search topics, terms, or papers (e.g. MoE, KV cache, Logit Lens, quantization, Coconut, superposition)…">
+          <span id="guide-search-count" class="muted small">11 of 11 topics</span>
+        </div>
+        <div id="guide-jump" class="guide-jump"></div>
+        <div id="guide-cards" class="guide-cards"></div>
+      </div>
     </section>
   </main>
   <footer class="legend"><span>Static model metadata</span><span>System-wide resource readings</span><span id="build-stamp">Build time unavailable</span><span>Unavailable values shown as —</span></footer>

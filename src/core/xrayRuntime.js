@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -9,7 +10,18 @@ import { gpuInfo } from './usage.js';
 import { consumeSseStream, normalizeCaptureMode, sanitizeXrayEvent, streamHttpStatus } from './xrayEvents.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-export const DEFAULT_XRAY_SERVER_EXE = path.resolve(REPO_ROOT, '..', 'llama.cpp', 'build-xray', 'bin', 'Release', 'llama-server.exe');
+export function resolveDefaultXrayServerExe({
+  resourcesPath = process.resourcesPath || null,
+  repoRoot = REPO_ROOT,
+  existsSync = fsSync.existsSync,
+} = {}) {
+  if (resourcesPath) {
+    const bundled = path.join(resourcesPath, 'xray', 'llama-server.exe');
+    if (existsSync(bundled)) return bundled;
+  }
+  return path.resolve(repoRoot, '..', 'llama.cpp', 'build-xray', 'bin', 'Release', 'llama-server.exe');
+}
+export const DEFAULT_XRAY_SERVER_EXE = resolveDefaultXrayServerExe();
 const GUARDIAN_PATH = fileURLToPath(new URL('./xrayGuardian.js', import.meta.url));
 const HEALTH_TIMEOUT_MS = 10 * 60 * 1000;
 const HEALTH_INTERVAL_MS = 500;
@@ -257,12 +269,13 @@ export class XraySession {
     const isFull = captureMode === 'full';
     const matmulEnabled = isFull && config.matmulEnabled === true;
     const attnResidualEnabled = isFull && config.attnResidualEnabled === true;
+    const attnWeightsEnabled = captureMode !== 'off' && config.attnWeightsEnabled === true;
     const lensEnabled = isFull && config.lensEnabled !== false;
     const fitMode = config.fitMode === 'manual' ? 'manual' : 'auto';
     const cpuMoeLayersRaw = config.cpuMoeLayers == null || config.cpuMoeLayers === '' ? 0 : Number(config.cpuMoeLayers);
     if (!Number.isInteger(cpuMoeLayersRaw) || cpuMoeLayersRaw < 0 || cpuMoeLayersRaw > 4096) throw new Error('CPU MoE layers must be an integer from 0 to 4096.');
     const cpuMoeAll = config.cpuMoeAll === true;
-    return { modelPath, serverPath, contextSize, gpuLayers, fitMode, cpuMoeLayers: cpuMoeLayersRaw, cpuMoeAll, tokenIdsEnabled: config.tokenIdsEnabled === true, captureMode, matmulEnabled, attnResidualEnabled, lensEnabled };
+    return { modelPath, serverPath, contextSize, gpuLayers, fitMode, cpuMoeLayers: cpuMoeLayersRaw, cpuMoeAll, tokenIdsEnabled: config.tokenIdsEnabled === true, captureMode, matmulEnabled, attnResidualEnabled, attnWeightsEnabled, lensEnabled };
   }
 
   async start(config) {
@@ -304,6 +317,7 @@ export class XraySession {
         if (clean.cpuMoeAll) args.push('-ot', '.ffn_.*_exps.=CPU');
         else if (clean.cpuMoeLayers > 0) args.push('--n-cpu-moe', String(clean.cpuMoeLayers));
       }
+      if (clean.attnWeightsEnabled) args.push('-fa', 'off');
       args.push('--jinja', '--api-key-file', this.keyFile);
       const env = {
         ...process.env,
@@ -311,6 +325,7 @@ export class XraySession {
         XRAY_CAPTURE: clean.captureMode,
         XRAY_MATMUL: clean.matmulEnabled ? '1' : '0',
         XRAY_ATTN_RESIDUAL: clean.attnResidualEnabled ? '1' : '0',
+        XRAY_ATTN_WEIGHTS: clean.attnWeightsEnabled ? '1' : '0',
         XRAY_LENS: clean.lensEnabled ? '1' : '0',
       };
       if (clean.tokenIdsEnabled) env.XRAY_EVENTS_TOKEN_IDS = '1';
@@ -625,6 +640,36 @@ export class XraySession {
       return { ok: true, ...data };
     } catch {
       return { ok: false, error: 'Weight heatmap request failed.' };
+    }
+  }
+
+  async steer(payload = {}) {
+    if (!this.port || !this.key || !this.child || this.childExited) {
+      return { ok: false, error: 'X-Ray server is not running.' };
+    }
+    const url = 'http://127.0.0.1:' + this.port + '/xray/steer';
+    logOutbound(this.onTrigger, url, 'xray.steer');
+    try {
+      const response = await fetchWithTimeout(this.fetchImpl, url, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + this.key,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify(payload || {}),
+        redirect: 'error',
+        cache: 'no-store',
+      }, this.abortController?.signal, 10000);
+      if (!response.ok) {
+        let err = 'HTTP ' + response.status;
+        try { const parsed = await response.json(); if (parsed?.error) err = parsed.error; } catch {}
+        return { ok: false, error: err };
+      }
+      const data = await response.json();
+      return { ok: true, ...data };
+    } catch {
+      return { ok: false, error: 'X-Ray steer request failed.' };
     }
   }
 

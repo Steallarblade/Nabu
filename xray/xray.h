@@ -9,6 +9,7 @@
 constexpr int32_t XRAY_VEC_SAMPLE_DIM = 64;
 constexpr int32_t XRAY_LENS_TOP_K = 5;
 constexpr int32_t XRAY_ROUTE_MAX_K = 16;
+constexpr int32_t XRAY_ATTN_TOP_K = 16;
 
 enum class xray_event_type : uint8_t {
     run_start,
@@ -19,6 +20,7 @@ enum class xray_event_type : uint8_t {
     matmul,
     lens,
     route,
+    attn,
     token,
     stop,
 };
@@ -92,6 +94,10 @@ struct xray_event_record {
     int32_t route_count;
     int32_t route_experts[XRAY_ROUTE_MAX_K];
     float route_weights[XRAY_ROUTE_MAX_K];
+    int32_t attn_kv_len;
+    int32_t attn_count;
+    int32_t attn_pos[XRAY_ATTN_TOP_K];
+    float attn_weights[XRAY_ATTN_TOP_K];
     xray_event_type type;
     xray_phase phase;
     xray_capture_mode capture_mode;
@@ -117,6 +123,7 @@ bool xray_event_stream_enabled();
 bool xray_event_token_ids_enabled();
 bool xray_matmul_enabled();
 bool xray_attn_residual_enabled();
+bool xray_attn_weights_enabled();
 bool xray_lens_enabled();
 xray_capture_mode xray_get_capture_mode();
 const char * xray_capture_mode_name(xray_capture_mode mode);
@@ -139,3 +146,22 @@ std::vector<xray_lens_layer_result> xray_compute_logit_lens();
 
 // On-demand downsampled weight heatmap (up to max_size x max_size, dequantized via ggml type traits).
 xray_weight_heatmap xray_get_weight_heatmap(const std::string & tensor_name, int32_t max_size = 64);
+
+// Stage E: Non-destructive in-RAM per-layer gain/mute & full-dim activation steering (never touches .gguf on disk).
+struct xray_steer_status {
+    bool active = false;
+    float alpha = 0.0f;
+    int32_t layer_min = 0;
+    int32_t layer_max = 999;
+    int32_t vector_layers = 0;
+    int32_t gain_overrides = 0;
+    int32_t neuron_overrides = 0;
+    std::string record_side = "none";
+};
+
+xray_steer_status xray_steer_get_status();
+xray_steer_status xray_steer_set_gain(int32_t layer, float gain);
+xray_steer_status xray_steer_set_neuron(int32_t layer, int32_t neuron, float delta);
+xray_steer_status xray_steer_set_alpha(float alpha, int32_t layer_min, int32_t layer_max);
+xray_steer_status xray_steer_set_record(const std::string & side);
+xray_steer_status xray_steer_reset_all();

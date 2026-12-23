@@ -130,8 +130,8 @@ test('guardian kills the launched child tree and removes its per-launch key file
 });
 
 test('sanitizeXrayEvent preserves A1/A2 layer, vec_sample, matmul, prefill_progress, and capabilities fields while stripping secrets', () => {
-  const cap = sanitizeXrayEvent({ type: 'capabilities', token_ids_enabled: false, capture: 'full', lens_enabled: true, matmul_enabled: false, attn_residual_enabled: false, api_key: 'secret' });
-  assert.deepEqual(cap, { type: 'capabilities', token_ids_enabled: false, capture: 'full', matmul_enabled: false, attn_residual_enabled: false, lens_enabled: true });
+  const cap = sanitizeXrayEvent({ type: 'capabilities', token_ids_enabled: false, capture: 'full', lens_enabled: true, matmul_enabled: false, attn_residual_enabled: false, attn_weights_enabled: false, api_key: 'secret' });
+  assert.deepEqual(cap, { type: 'capabilities', token_ids_enabled: false, capture: 'full', matmul_enabled: false, attn_residual_enabled: false, attn_weights_enabled: false, lens_enabled: true });
 
   const rs = sanitizeXrayEvent({
     type: 'run_start', seq: 1, ts_ms: 100, run_id: 7, slot: 0, prompt_tokens: 512,

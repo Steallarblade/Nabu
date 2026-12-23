@@ -1,0 +1,24 @@
+Third-Party Licenses & Notices
+==============================
+
+LLM Inference Visualizer bundles or integrates with the following open-source
+and redistributable components, each remaining under its own license:
+
+1. llama.cpp / ggml
+   - Source: https://github.com/ggml-org/llama.cpp
+   - License: MIT License
+   - Copyright (c) 2023-2026 The ggml authors
+   - Note: Portable Windows releases may bundle a locally patched llama-server.exe
+     built from the pinned upstream commit documented in xray/README.md.
+
+2. Electron
+   - Source: https://github.com/electron/electron
+   - License: MIT License (plus Chromium / V8 / Node.js third-party notices)
+
+3. Three.js
+   - Source: https://github.com/mrdoob/three.js
+   - License: MIT License
+
+4. NVIDIA CUDA Runtime Redistributable DLLs (cudart64, cublas64, cublasLt64)
+   - Redistributed under the NVIDIA CUDA Toolkit End User License Agreement (EULA)
+     solely to run the bundled CUDA-enabled llama-server.exe.
